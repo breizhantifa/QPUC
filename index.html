@@ -112,6 +112,7 @@
         clockOffset: 0,           // serverNow - Date.now() côté joueur
         localTimerInterval: null,
         lastBuzzEventId: null,
+        lastHandKey: null,
         lastTickKey: null,
         lastTimeoutKey: null,
         lastWinnerId: null,
@@ -222,12 +223,35 @@
       }
 
       const sfx = {
-        buzz() { playTone(620, 0.12, 'sawtooth', 0.18, 0); playTone(880, 0.18, 'triangle', 0.2, 0.06); },
-        correct() { playTone(523.25, 0.12, 'triangle', 0.18, 0); playTone(659.25, 0.14, 'triangle', 0.18, 0.09); playTone(783.99, 0.26, 'triangle', 0.22, 0.18); },
-        wrong() { playTone(220, 0.2, 'sawtooth', 0.16, 0); playTone(164.81, 0.32, 'sawtooth', 0.18, 0.12); },
-        tick() { playTone(740, 0.05, 'sine', 0.09, 0); },
-        step() { playTone(500, 0.09, 'triangle', 0.13, 0); },
-        timeout() { playTone(320, 0.25, 'square', 0.16, 0); playTone(220, 0.45, 'square', 0.16, 0.22); },
+        buzz() {
+          playTone(620, 0.12, 'sawtooth', 0.18, 0);
+          playTone(880, 0.18, 'triangle', 0.2, 0.06);
+        },
+        correct() {
+          playTone(523.25, 0.12, 'triangle', 0.18, 0);
+          playTone(659.25, 0.14, 'triangle', 0.18, 0.09);
+          playTone(783.99, 0.26, 'triangle', 0.22, 0.18);
+        },
+        qualified() {
+          playTone(523.25, 0.11, 'triangle', 0.2, 0);
+          playTone(659.25, 0.11, 'triangle', 0.2, 0.09);
+          playTone(783.99, 0.13, 'triangle', 0.22, 0.18);
+          playTone(1046.5, 0.34, 'triangle', 0.25, 0.28);
+        },
+        wrong() {
+          playTone(220, 0.2, 'sawtooth', 0.16, 0);
+          playTone(164.81, 0.32, 'sawtooth', 0.18, 0.12);
+        },
+        tick() {
+          playTone(740, 0.05, 'sine', 0.09, 0);
+        },
+        step() {
+          playTone(500, 0.09, 'triangle', 0.13, 0);
+        },
+        timeout() {
+          playTone(320, 0.25, 'square', 0.16, 0);
+          playTone(220, 0.45, 'square', 0.16, 0.22);
+        },
         victory() {
           playTone(523.25, 0.15, 'triangle', 0.2, 0);
           playTone(659.25, 0.15, 'triangle', 0.2, 0.12);
@@ -254,18 +278,11 @@
           toast.style.transition = 'opacity 0.25s ease';
           toast.style.opacity = '0';
           setTimeout(() => toast.remove(), 260);
-        }, 3000);
+        }, 2800);
       }
 
-      // Copie presse-papiers (Clipboard API + fallback execCommand)
-      async function copyTextToClipboard(text) {
-        try {
-          if (navigator.clipboard && window.isSecureContext) {
-            await navigator.clipboard.writeText(text);
-            showToast('Lien copié !', 'success');
-            return;
-          }
-        } catch (e) {}
+      // Copie compatible iFrame (execCommand)
+      function copyTextToClipboard(text) {
         const textarea = document.createElement('textarea');
         textarea.value = text;
         textarea.style.position = 'fixed';
@@ -329,7 +346,7 @@
         document.getElementById('qr-close-btn').onclick = closeModal;
       }
 
-      function openVictoryModal(winnerName, score) {
+      function openVictoryModal(winnerName, score, targetScore = 12) {
         const modal = document.getElementById('modal-container');
         if (!modal) return;
         modal.innerHTML = `
@@ -337,7 +354,7 @@
             <div class="text-6xl mb-3">🏆</div>
             <div class="text-xs font-black uppercase tracking-widest text-amber-300 mb-2">Champion de la partie !</div>
             <div class="text-4xl sm:text-5xl font-black text-white mb-2">${escapeHtml(winnerName)}</div>
-            <div class="text-xl font-bold text-cyan-300 mb-6">${score} points en Face-à-Face</div>
+            <div class="text-xl font-bold text-cyan-300 mb-6">${score} / ${targetScore} points en Face-à-Face</div>
             <button id="victory-close-btn" class="w-full py-3.5 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-lg transition">
               Continuer
             </button>
@@ -363,19 +380,20 @@
       }
 
       // =========================================================================
-      // 4. ÉTAT INITIAL DE LA PARTIE & GESTION RÉSEAU PEERJS
+      // 4. MODÈLE DE DONNÉES & RÉSEAU PEERJS (WEBRTC)
       // =========================================================================
       function createInitialRoomData(code) {
         return {
           code,
           createdAt: Date.now(),
           round: '9pg', // '9pg' | '4als' | 'faf'
-          players: [],  // [{ id, name, online, score9pg, best4als, scoreFaf, joinedAt }]
+          players: [],  // [{ id, name, score9pg, best4als, scoreFaf, online, joinedAt }]
           ninePG: {
             questionValue: 1,
             activeBuzzerId: null,
             buzzEventId: 0,
-            lockedOutIds: []
+            lockedOutIds: [],
+            qualifiedIds: []
           },
           fourALS: {
             activePlayerId: null,
@@ -386,25 +404,26 @@
             endTimeMs: null
           },
           faf: {
-            finalistIds: [],
-            starterId: null,
-            handPlayerId: null,
-            buzzedPlayerId: null,
+            finalistIds: [],        // [id1, id2]
+            mode: '20s',            // '20s' | '30s'
             targetScore: 12,        // 9 | 12 | 15
-            mode: '20s',            // '20s' (8/6/4/2) | '30s' (12/9/6/3)
             totalDurationMs: 20000,
             remainingMs: 20000,
-            currentPoints: 4,       // 4 -> 3 -> 2 -> 1
-            running: false,
             endTimeMs: null,
+            running: false,
             timedOut: false,
+            starterId: null,        // finaliste qui débute la question
+            handPlayerId: null,     // finaliste qui a actuellement la main
+            buzzedPlayerId: null,   // finaliste ayant buzzé (chrono figé)
+            currentZoneIndex: 0,    // 0 (4pts) | 1 (3pts) | 2 (2pts) | 3 (1pt)
+            currentPoints: 4,       // 4 | 3 | 2 | 1
             buzzEventId: 0,
             winnerId: null
           }
         };
       }
 
-      function destroyNetwork() {
+      function destroyPeer() {
         if (state.connectTimeoutId) {
           clearTimeout(state.connectTimeoutId);
           state.connectTimeoutId = null;
@@ -423,8 +442,28 @@
         }
       }
 
+      function broadcastState() {
+        if (state.view !== 'host' || !state.room) return;
+        saveHostRoom(state.room);
+        const payload = {
+          type: 'STATE_UPDATE',
+          room: state.room,
+          serverNow: Date.now()
+        };
+        state.hostConnections.forEach((conn, pid) => {
+          if (conn && conn.open) {
+            try {
+              conn.send(payload);
+            } catch (e) {
+              console.warn('Erreur envoi vers', pid, e);
+            }
+          }
+        });
+        handleRoomSideEffects(state.room);
+        render();
+      }
+
       function handleRoomSideEffects(room) {
-        if (!room) return;
         // Son de buzz (9PG ou Face-à-Face)
         if (room.round === '9pg' && room.ninePG?.activeBuzzerId && room.ninePG.buzzEventId !== state.lastBuzzEventId) {
           state.lastBuzzEventId = room.ninePG.buzzEventId;
@@ -440,13 +479,21 @@
             vibrate([80, 40, 80]);
           }
         }
-        // Victoire Face-à-Face
+        // Vibration légère quand le joueur récupère la main pendant le Face-à-Face
+        if (room.round === 'faf' && room.faf?.running && state.view === 'player') {
+          const handKey = `${room.faf.handPlayerId}_${room.faf.currentZoneIndex}_${room.faf.endTimeMs}`;
+          if (room.faf.handPlayerId === state.playerId && state.lastHandKey !== handKey) {
+            state.lastHandKey = handKey;
+            vibrate(45);
+          }
+        }
+        // Victoire en Face-à-Face
         if (room.round === 'faf' && room.faf?.winnerId && room.faf.winnerId !== state.lastWinnerId) {
           state.lastWinnerId = room.faf.winnerId;
           const winner = (room.players || []).find(p => p.id === room.faf.winnerId);
           if (winner) {
             sfx.victory();
-            openVictoryModal(winner.name, winner.scoreFaf || 0);
+            openVictoryModal(winner.name, winner.scoreFaf || 0, room.faf.targetScore || 12);
           }
         }
         if (!room.faf?.winnerId) {
@@ -454,39 +501,21 @@
         }
       }
 
-      // --- CÔTÉ ANIMATEUR (AUTHORITATIVE HOST) ---
-      function broadcastState() {
-        if (state.view !== 'host' || !state.room) return;
-        saveHostRoom(state.room);
-        const payload = {
-          type: 'STATE',
-          room: state.room,
-          hostNow: Date.now()
-        };
-        state.hostConnections.forEach((conn) => {
-          if (conn && conn.open) {
-            try { conn.send(payload); } catch (e) {}
-          }
-        });
-        handleRoomSideEffects(state.room);
-        render();
-      }
-
-      function startHostPeer(preferredCode = null, attempt = 0, existingRoom = null) {
+      // --- CRÉATION SALLE ANIMATEUR ---
+      function startHostPeer(requestedCode = null, attempt = 0, restoredRoom = null) {
         if (typeof Peer === 'undefined') {
-          showToast('PeerJS non chargé. Vérifiez votre connexion Internet.', 'error');
+          showToast('Bibliothèque réseau (PeerJS) indisponible.', 'error');
           state.isBusy = false;
           render();
           return;
         }
-        destroyNetwork();
-        const code = preferredCode || generateRoomCode();
-        const peerId = `${PEER_PREFIX}${code}`;
-
+        destroyPeer();
+        const code = requestedCode || generateRoomCode();
         state.isBusy = true;
+        state.connectionStatus = 'connecting';
         render();
 
-        const peer = new Peer(peerId, PEER_CONFIG);
+        const peer = new Peer(PEER_PREFIX + code, PEER_CONFIG);
         state.peer = peer;
 
         peer.on('open', () => {
@@ -494,22 +523,18 @@
           state.roomCode = code;
           state.view = 'host';
           state.connectionStatus = 'connected';
-          if (existingRoom && existingRoom.code === code) {
-            // Marque tous les joueurs hors-ligne en attendant leur reconnexion
-            existingRoom.players = (existingRoom.players || []).map(p => ({ ...p, online: false }));
-            state.room = existingRoom;
+          if (restoredRoom && restoredRoom.code === code) {
+            state.room = restoredRoom;
+            // Marque les joueurs hors-ligne le temps qu'ils se reconnectent
+            (state.room.players || []).forEach(p => { p.online = false; });
           } else {
             state.room = createInitialRoomData(code);
           }
           saveSession({ role: 'host', roomCode: code });
           saveHostRoom(state.room);
+          showToast(`Salle ${code} prête !`, 'success');
           render();
-          if (!existingRoom) {
-            showToast(`Salle ${code} prête !`, 'success');
-            openQrModal(code);
-          } else {
-            showToast(`Salle ${code} restaurée.`, 'info');
-          }
+          if (!restoredRoom) openQrModal(code);
         });
 
         peer.on('connection', (conn) => {
@@ -517,18 +542,25 @@
         });
 
         peer.on('error', (err) => {
-          console.error('PeerJS Host error:', err);
-          if (err.type === 'unavailable-id' && attempt < 5) {
+          console.error('Erreur Peer Animateur:', err);
+          if (err.type === 'unavailable-id' && !requestedCode && attempt < 5) {
             startHostPeer(null, attempt + 1, null);
             return;
           }
           state.isBusy = false;
           if (state.view !== 'host') {
-            showToast('Impossible de créer la salle (réseau ou pare-feu).', 'error');
+            showToast('Impossible de créer le salon réseau. Réessayez.', 'error');
+            state.connectionStatus = 'disconnected';
           } else {
-            showToast('Alerte réseau Animateur : ' + (err.type || 'erreur'), 'warn');
+            showToast('Signalisation réseau interrompue.', 'warn');
           }
           render();
+        });
+
+        peer.on('disconnected', () => {
+          if (state.peer && !state.peer.destroyed) {
+            try { state.peer.reconnect(); } catch (e) {}
+          }
         });
       }
 
@@ -540,67 +572,82 @@
 
           if (msg.type === 'JOIN') {
             const name = String(msg.name || '').trim().slice(0, 20);
-            const playerId = String(msg.playerId || '').trim() || generatePlayerId();
+            const pid = msg.playerId || generatePlayerId();
             if (!name) {
-              conn.send({ type: 'ERROR', code: 'INVALID_NAME', message: 'Prénom invalide.' });
+              conn.send({ type: 'JOIN_REJECTED', reason: 'Prénom requis.' });
               return;
             }
-            const existing = state.room.players.find(p => p.id === playerId);
+            const existing = state.room.players.find(p => p.id === pid);
             if (existing) {
               existing.name = name;
               existing.online = true;
-            } else {
-              if (state.room.players.length >= 4) {
-                conn.send({ type: 'ERROR', code: 'ROOM_FULL', message: 'Cette salle est déjà complète (4 joueurs max).' });
-                setTimeout(() => { try { conn.close(); } catch (e) {} }, 300);
-                return;
-              }
-              state.room.players.push({
-                id: playerId,
-                name,
-                online: true,
-                score9pg: 0,
-                best4als: 0,
-                scoreFaf: 0,
-                joinedAt: Date.now()
+              boundPlayerId = existing.id;
+              state.hostConnections.set(existing.id, conn);
+              conn.send({
+                type: 'JOIN_ACCEPTED',
+                playerId: existing.id,
+                room: state.room,
+                serverNow: Date.now()
               });
+              showToast(`${name} s'est reconnecté.`, 'info');
+              broadcastState();
+              return;
             }
-            boundPlayerId = playerId;
-            state.hostConnections.set(playerId, conn);
-            conn.send({ type: 'JOINED', playerId, room: state.room, hostNow: Date.now() });
+            if (state.room.players.length >= 4) {
+              conn.send({ type: 'JOIN_REJECTED', reason: 'Cette salle est complète (4 joueurs max).' });
+              return;
+            }
+            const newPlayer = {
+              id: pid,
+              name,
+              score9pg: 0,
+              best4als: 0,
+              scoreFaf: 0,
+              online: true,
+              joinedAt: Date.now()
+            };
+            state.room.players.push(newPlayer);
+            boundPlayerId = pid;
+            state.hostConnections.set(pid, conn);
+            conn.send({
+              type: 'JOIN_ACCEPTED',
+              playerId: pid,
+              room: state.room,
+              serverNow: Date.now()
+            });
+            showToast(`${name} a rejoint la partie !`, 'success');
             broadcastState();
-            showToast(`${name} a rejoint la salle !`, 'success');
             return;
           }
 
           if (msg.type === 'BUZZ_9PG' && boundPlayerId) {
             handleHostBuzz9PG(boundPlayerId);
-            return;
-          }
-
-          if (msg.type === 'BUZZ_FAF' && boundPlayerId) {
+          } else if (msg.type === 'BUZZ_FAF' && boundPlayerId) {
             handleHostBuzzFaf(boundPlayerId);
           }
         });
 
-        conn.on('close', () => {
+        const handleDisconnect = () => {
           if (boundPlayerId && state.room) {
             if (state.hostConnections.get(boundPlayerId) === conn) {
               state.hostConnections.delete(boundPlayerId);
-            }
-            const p = state.room.players.find(pl => pl.id === boundPlayerId);
-            if (p) {
-              p.online = false;
-              broadcastState();
+              const p = state.room.players.find(pl => pl.id === boundPlayerId);
+              if (p) {
+                p.online = false;
+                broadcastState();
+              }
             }
           }
-        });
+        };
+
+        conn.on('close', handleDisconnect);
+        conn.on('error', handleDisconnect);
       }
 
-      // --- CÔTÉ JOUEUR ---
+      // --- CONNEXION JOUEUR ---
       function connectAsPlayer(rawCode, rawName, existingPlayerId = null) {
         if (typeof Peer === 'undefined') {
-          state.joinError = 'PeerJS non chargé. Vérifiez votre connexion Internet.';
+          state.joinError = 'Bibliothèque réseau indisponible.';
           render();
           return;
         }
@@ -617,175 +664,203 @@
           return;
         }
 
-        destroyNetwork();
-        const playerId = existingPlayerId || generatePlayerId();
-        state.roomCode = code;
-        state.playerId = playerId;
-        state.playerName = name;
+        destroyPeer();
         state.isBusy = true;
         state.joinError = '';
         state.connectionStatus = 'connecting';
+        state.roomCode = code;
+        state.playerName = name;
+        const pid = existingPlayerId || generatePlayerId();
+        state.playerId = pid;
         render();
 
         const peer = new Peer(PEER_CONFIG);
         state.peer = peer;
 
-        // Timeout de connexion 10 secondes
         state.connectTimeoutId = setTimeout(() => {
           if (state.connectionStatus !== 'connected') {
-            destroyNetwork();
             state.isBusy = false;
             state.connectionStatus = 'disconnected';
-            state.joinError = `Impossible de joindre la salle ${code} (salle introuvable ou pare-feu bloquant WebRTC).`;
-            if (state.view === 'player') {
-              showToast('Délai de reconnexion dépassé.', 'error');
-            }
+            state.joinError = `Salle ${code} introuvable ou Animateur hors-ligne.`;
+            destroyPeer();
             render();
           }
         }, CONNECT_TIMEOUT_MS);
 
         peer.on('open', () => {
-          const conn = peer.connect(`${PEER_PREFIX}${code}`, { reliable: true });
+          const conn = peer.connect(PEER_PREFIX + code, { reliable: true });
           state.playerConn = conn;
 
           conn.on('open', () => {
-            conn.send({ type: 'JOIN', playerId, name });
+            conn.send({ type: 'JOIN', name, playerId: pid });
           });
 
           conn.on('data', (msg) => {
             if (!msg || typeof msg !== 'object') return;
-            if (msg.type === 'ERROR') {
-              clearTimeout(state.connectTimeoutId);
-              destroyNetwork();
-              state.isBusy = false;
-              state.connectionStatus = 'idle';
-              state.joinError = msg.message || 'Connexion refusée.';
-              state.view = 'landing';
-              render();
-              return;
+            if (msg.serverNow) {
+              state.clockOffset = msg.serverNow - Date.now();
             }
-            if (msg.type === 'KICKED') {
-              clearTimeout(state.connectTimeoutId);
-              showToast("Vous avez été retiré de la salle par l'animateur.", 'warn');
-              leaveToLanding();
-              return;
-            }
-            if (msg.type === 'JOINED' || msg.type === 'STATE') {
+            if (msg.type === 'JOIN_ACCEPTED') {
               if (state.connectTimeoutId) {
                 clearTimeout(state.connectTimeoutId);
                 state.connectTimeoutId = null;
               }
-              if (typeof msg.hostNow === 'number') {
-                state.clockOffset = msg.hostNow - Date.now();
-              }
-              state.room = msg.room;
               state.isBusy = false;
+              state.playerId = msg.playerId;
+              state.room = msg.room;
+              state.view = 'player';
               state.connectionStatus = 'connected';
-              if (state.view !== 'player') {
-                state.view = 'player';
-                saveSession({ role: 'player', roomCode: code, playerId, playerName: name });
-                showToast(`Connecté en tant que ${name} !`, 'success');
+              saveSession({ role: 'player', roomCode: code, playerId: msg.playerId, playerName: name });
+              showToast(`Connecté en tant que ${name} !`, 'success');
+              handleRoomSideEffects(msg.room);
+              render();
+            } else if (msg.type === 'JOIN_REJECTED') {
+              if (state.connectTimeoutId) {
+                clearTimeout(state.connectTimeoutId);
+                state.connectTimeoutId = null;
               }
-              handleRoomSideEffects(state.room);
+              state.isBusy = false;
+              state.connectionStatus = 'idle';
+              state.joinError = msg.reason || 'Connexion refusée.';
+              destroyPeer();
               render();
+            } else if (msg.type === 'STATE_UPDATE') {
+              state.room = msg.room;
+              // Vérifie si le joueur a été retiré par l'animateur
+              const stillInRoom = (msg.room.players || []).some(p => p.id === state.playerId);
+              if (!stillInRoom) {
+                showToast("Vous avez été retiré de la salle par l'animateur.", 'warn');
+                leaveToLanding();
+                return;
+              }
+              handleRoomSideEffects(msg.room);
+              render();
+            } else if (msg.type === 'ROOM_CLOSED') {
+              showToast("L'animateur a fermé la salle.", 'warn');
+              leaveToLanding();
             }
           });
 
-          conn.on('close', () => {
-            if (state.view === 'player') {
-              state.connectionStatus = 'disconnected';
-              showToast('Connexion perdue avec l’animateur.', 'warn');
-              render();
-            }
-          });
-
-          conn.on('error', () => {
+          const onLost = () => {
             if (state.view === 'player') {
               state.connectionStatus = 'disconnected';
               render();
             }
-          });
+          };
+          conn.on('close', onLost);
+          conn.on('error', onLost);
         });
 
         peer.on('error', (err) => {
-          console.error('PeerJS Player error:', err);
-          if (err.type === 'peer-unavailable') {
+          console.error('Erreur Peer Joueur:', err);
+          if (state.connectTimeoutId) {
             clearTimeout(state.connectTimeoutId);
-            destroyNetwork();
-            state.isBusy = false;
-            state.connectionStatus = 'disconnected';
-            state.joinError = `Aucune salle active trouvée avec le code ${code}.`;
-            render();
+            state.connectTimeoutId = null;
           }
+          state.isBusy = false;
+          state.connectionStatus = 'disconnected';
+          if (state.view === 'landing') {
+            state.joinError = err.type === 'peer-unavailable'
+              ? `Aucune salle active trouvée avec le code ${code}.`
+              : 'Impossible de joindre la salle. Vérifiez le code.';
+          }
+          render();
         });
       }
 
       function sendPlayerAction(type) {
-        if (!state.playerConn || !state.playerConn.open) {
-          showToast('Hors ligne. Cliquez sur Reconnecter.', 'warn');
+        if (state.view !== 'player' || !state.playerConn || !state.playerConn.open) {
+          showToast('Hors-ligne : cliquez sur Reconnecter.', 'warn');
           return;
         }
+        vibrate(35);
         try {
           state.playerConn.send({ type });
-        } catch (e) {}
+        } catch (e) {
+          showToast('Erreur envoi du buzz.', 'error');
+        }
       }
 
       function leaveToLanding() {
-        destroyNetwork();
+        if (state.view === 'host') {
+          state.hostConnections.forEach(conn => {
+            try { if (conn.open) conn.send({ type: 'ROOM_CLOSED' }); } catch (e) {}
+          });
+        }
+        destroyPeer();
         clearSession();
         closeModal();
         state.roomCode = '';
         state.playerId = null;
         state.playerName = '';
         state.room = null;
+        state.connectionStatus = 'idle';
         state.isBusy = false;
         state.joinError = '';
-        state.connectionStatus = 'idle';
         state.view = 'landing';
         render();
       }
 
       // =========================================================================
-      // 5. LOGIQUE DE JEU (EXÉCUTÉE SYNCHRONEMENT PAR L'ANIMATEUR)
+      // 5. LOGIQUE MÉTIER ANIMATEUR (3 MANCHES)
       // =========================================================================
       function removePlayer(playerId) {
-        if (state.view !== 'host' || !state.room) return;
+        if (!state.room) return;
         const conn = state.hostConnections.get(playerId);
-        if (conn && conn.open) {
-          try { conn.send({ type: 'KICKED' }); } catch (e) {}
-          setTimeout(() => { try { conn.close(); } catch (e) {} }, 150);
+        if (conn) {
+          try { conn.close(); } catch (e) {}
+          state.hostConnections.delete(playerId);
         }
-        state.hostConnections.delete(playerId);
         state.room.players = state.room.players.filter(p => p.id !== playerId);
         if (state.room.ninePG.activeBuzzerId === playerId) state.room.ninePG.activeBuzzerId = null;
-        state.room.ninePG.lockedOutIds = state.room.ninePG.lockedOutIds.filter(id => id !== playerId);
+        state.room.ninePG.lockedOutIds = (state.room.ninePG.lockedOutIds || []).filter(id => id !== playerId);
+        state.room.ninePG.qualifiedIds = (state.room.ninePG.qualifiedIds || []).filter(id => id !== playerId);
         if (state.room.fourALS.activePlayerId === playerId) {
           state.room.fourALS.activePlayerId = null;
           state.room.fourALS.running = false;
           state.room.fourALS.endTimeMs = null;
         }
-        state.room.faf.finalistIds = state.room.faf.finalistIds.filter(id => id !== playerId);
-        if (state.room.faf.starterId === playerId) state.room.faf.starterId = state.room.faf.finalistIds[0] || null;
-        if (state.room.faf.handPlayerId === playerId) state.room.faf.handPlayerId = state.room.faf.starterId;
-        if (state.room.faf.buzzedPlayerId === playerId) state.room.faf.buzzedPlayerId = null;
+        const f = state.room.faf;
+        if ((f.finalistIds || []).includes(playerId)) {
+          f.finalistIds = f.finalistIds.filter(id => id !== playerId);
+          resetFafQuestionState();
+        }
         broadcastState();
       }
 
       function switchRound(round) {
         if (!state.room) return;
         state.room.round = round;
-        state.room.fourALS.running = false;
-        state.room.fourALS.endTimeMs = null;
-        state.room.faf.running = false;
-        state.room.faf.endTimeMs = null;
+        // Met en pause les chronos lors d'un changement d'onglet
+        if (state.room.fourALS.running && state.room.fourALS.endTimeMs) {
+          state.room.fourALS.remainingMs = Math.max(0, state.room.fourALS.endTimeMs - Date.now());
+          state.room.fourALS.running = false;
+          state.room.fourALS.endTimeMs = null;
+        }
+        if (state.room.faf.running && state.room.faf.endTimeMs) {
+          state.room.faf.remainingMs = Math.max(0, state.room.faf.endTimeMs - Date.now());
+          state.room.faf.running = false;
+          state.room.faf.endTimeMs = null;
+        }
         broadcastState();
       }
 
-      // --- 9 POINTS GAGNANTS ---
+      // --- MANCHE 1 : 9 POINTS GAGNANTS ---
+      function is9PGRoundFinished(room) {
+        const players = room?.players || [];
+        if (players.length === 0) return false;
+        const qualifiedCount = players.filter(p => (p.score9pg || 0) >= 9).length;
+        const maxQualifiers = players.length >= 4 ? 3 : players.length;
+        return qualifiedCount >= maxQualifiers;
+      }
+
       function handleHostBuzz9PG(playerId) {
         if (!state.room || state.room.round !== '9pg') return;
+        if (is9PGRoundFinished(state.room)) return; // Manche terminée
+        const player = (state.room.players || []).find(p => p.id === playerId);
+        if (!player || (player.score9pg || 0) >= 9) return; // Déjà qualifié -> stop pour lui
         const n = state.room.ninePG;
-        if (n.activeBuzzerId) return; // Déjà buzzé
+        if (n.activeBuzzerId) return; // Quelqu'un a déjà buzzé
         if ((n.lockedOutIds || []).includes(playerId)) return; // Bloqué pour cette question
         n.activeBuzzerId = playerId;
         n.buzzEventId = Date.now();
@@ -803,13 +878,25 @@
         const n = state.room.ninePG;
         const activeId = n.activeBuzzerId;
         if (!activeId) return;
+
         if (isCorrect) {
           const pts = n.questionValue || 1;
           const p = state.room.players.find(pl => pl.id === activeId);
-          if (p) p.score9pg = (p.score9pg || 0) + pts;
+          let justQualified = false;
+          if (p) {
+            const wasQualified = (p.score9pg || 0) >= 9;
+            p.score9pg = Math.min(9, (p.score9pg || 0) + pts);
+            if (!wasQualified && p.score9pg >= 9) {
+              if (!Array.isArray(n.qualifiedIds)) n.qualifiedIds = [];
+              if (!n.qualifiedIds.includes(p.id)) n.qualifiedIds.push(p.id);
+              justQualified = true;
+              showToast(`🎉 ${p.name} est qualifié #${n.qualifiedIds.length} !`, 'success');
+            }
+          }
           n.activeBuzzerId = null;
           n.lockedOutIds = [];
-          sfx.correct();
+          if (justQualified) sfx.qualified();
+          else sfx.correct();
         } else {
           if (!n.lockedOutIds.includes(activeId)) n.lockedOutIds.push(activeId);
           n.activeBuzzerId = null;
@@ -830,19 +917,22 @@
         state.room.players.forEach(p => { p.score9pg = 0; });
         state.room.ninePG.activeBuzzerId = null;
         state.room.ninePG.lockedOutIds = [];
+        state.room.ninePG.qualifiedIds = [];
         showToast('Scores 9PG réinitialisés.', 'info');
         broadcastState();
       }
 
-      // --- 4 À LA SUITE ---
+      // --- MANCHE 2 : 4 À LA SUITE ---
       function selectPlayer4ALS(playerId) {
         if (!state.room) return;
-        const f = state.room.fourALS;
-        f.activePlayerId = playerId;
-        f.currentStreak = 0;
-        f.remainingMs = f.durationMs || 40000;
-        f.running = false;
-        f.endTimeMs = null;
+        state.room.fourALS = {
+          activePlayerId: playerId,
+          currentStreak: 0,
+          durationMs: 40000,
+          remainingMs: 40000,
+          running: false,
+          endTimeMs: null
+        };
         broadcastState();
       }
 
@@ -855,7 +945,8 @@
           f.running = false;
           f.endTimeMs = null;
         } else {
-          const rem = f.remainingMs > 0 ? f.remainingMs : (f.durationMs || 40000);
+          const rem = f.remainingMs > 0 ? f.remainingMs : 40000;
+          f.remainingMs = rem;
           f.running = true;
           f.endTimeMs = Date.now() + rem;
         }
@@ -864,24 +955,23 @@
 
       function resetTimer4ALS() {
         if (!state.room) return;
-        const f = state.room.fourALS;
-        f.running = false;
-        f.remainingMs = f.durationMs || 40000;
-        f.endTimeMs = null;
-        f.currentStreak = 0;
+        state.room.fourALS.running = false;
+        state.room.fourALS.remainingMs = 40000;
+        state.room.fourALS.endTimeMs = null;
+        state.room.fourALS.currentStreak = 0;
         broadcastState();
       }
 
       function judge4ALS(isCorrect) {
         if (!state.room) return;
         const f = state.room.fourALS;
-        const activeId = f.activePlayerId;
-        if (!activeId) return;
+        if (!f.activePlayerId) return;
         if (isCorrect) {
-          const next = Math.min(4, (f.currentStreak || 0) + 1);
-          f.currentStreak = next;
-          const p = state.room.players.find(pl => pl.id === activeId);
-          if (p) p.best4als = Math.max(p.best4als || 0, next);
+          f.currentStreak = Math.min(4, (f.currentStreak || 0) + 1);
+          const p = state.room.players.find(pl => pl.id === f.activePlayerId);
+          if (p) {
+            p.best4als = Math.max(p.best4als || 0, f.currentStreak);
+          }
           sfx.correct();
         } else {
           f.currentStreak = 0;
@@ -890,78 +980,102 @@
         broadcastState();
       }
 
-      // --- FACE-À-FACE / JEU DÉCISIF (RÈGLES OFFICIELLES EXACTES) ---
-      function getOtherFinalistId(faf, playerId) {
+      // --- MANCHE 3 : FACE-À-FACE / JEU DÉCISIF ---
+      function getFafModeConfig(modeKey) {
+        return FAF_MODES[modeKey] || FAF_MODES['20s'];
+      }
+
+      function getFafOtherFinalist(faf, playerId) {
         return (faf.finalistIds || []).find(id => id !== playerId) || null;
       }
 
-      function getScheduledFafOwner(faf, pt) {
-        if (!faf.starterId) return null;
-        const otherId = getOtherFinalistId(faf, faf.starterId);
-        // Zone 4 -> starter, Zone 3 -> adversaire, Zone 2 -> starter, Zone 1 -> adversaire
-        return pt % 2 === 0 ? faf.starterId : otherId;
+      function getFafZoneOwner(faf, zoneIndex) {
+        const starter = faf.starterId || (faf.finalistIds || [])[0] || null;
+        const other = getFafOtherFinalist(faf, starter);
+        return zoneIndex % 2 === 0 ? starter : other;
       }
 
-      function getFafZoneFromRemaining(remainingMs, totalMs) {
-        if (remainingMs <= 0) return 1;
-        const ratio = remainingMs / (totalMs || 20000);
-        if (ratio > 0.6) return 4; // 40% : 20s->12s (8s)
-        if (ratio > 0.3) return 3; // 30% : 12s->6s  (6s)
-        if (ratio > 0.1) return 2; // 20% : 6s->2s   (4s)
-        return 1;                  // 10% : 2s->0s   (2s)
+      function getFafZoneFromRemaining(remainingMs, modeKey) {
+        const cfg = getFafModeConfig(modeKey);
+        const clamped = Math.max(0, Math.min(cfg.totalMs, remainingMs));
+        const elapsedSec = (cfg.totalMs - clamped) / 1000;
+        let acc = 0;
+        for (let i = 0; i < cfg.zones.length; i++) {
+          acc += cfg.zones[i];
+          if (elapsedSec < acc - 0.0001) {
+            return { zoneIndex: i, points: 4 - i };
+          }
+        }
+        return { zoneIndex: 3, points: 1 };
       }
 
-      function getTrailingFinalistId(room) {
-        const ids = room.faf?.finalistIds || [];
-        if (ids.length < 2) return ids[0] || null;
-        const p1 = (room.players || []).find(p => p.id === ids[0]);
-        const p2 = (room.players || []).find(p => p.id === ids[1]);
-        if (!p1 || !p2) return ids[0];
+      function pickRecommendedStarter(room) {
+        const f = room.faf;
+        if ((f.finalistIds || []).length < 2) return f.finalistIds[0] || null;
+        const p1 = room.players.find(p => p.id === f.finalistIds[0]);
+        const p2 = room.players.find(p => p.id === f.finalistIds[1]);
+        if (!p1 || !p2) return f.finalistIds[0];
+        if ((p1.scoreFaf || 0) < (p2.scoreFaf || 0)) return p1.id;
         if ((p2.scoreFaf || 0) < (p1.scoreFaf || 0)) return p2.id;
-        return p1.id;
+        // En cas d'égalité, on alterne ou on garde le starter précédent
+        return f.starterId && f.finalistIds.includes(f.starterId) ? f.starterId : p1.id;
       }
 
-      function resetFafQuestionState(f, starterId) {
-        const cfg = FAF_MODES[f.mode] || FAF_MODES['20s'];
-        f.starterId = starterId;
-        f.handPlayerId = starterId;
-        f.buzzedPlayerId = null;
+      function resetFafQuestionState(keepStarter = true) {
+        if (!state.room) return;
+        const f = state.room.faf;
+        const cfg = getFafModeConfig(f.mode);
         f.totalDurationMs = cfg.totalMs;
         f.remainingMs = cfg.totalMs;
-        f.currentPoints = 4;
-        f.running = false;
         f.endTimeMs = null;
+        f.running = false;
         f.timedOut = false;
+        f.buzzedPlayerId = null;
+        f.currentZoneIndex = 0;
+        f.currentPoints = 4;
+        if (!keepStarter || !f.starterId || !(f.finalistIds || []).includes(f.starterId)) {
+          f.starterId = pickRecommendedStarter(state.room);
+        }
+        f.handPlayerId = f.starterId;
       }
 
       function toggleFinalist(playerId) {
         if (!state.room) return;
         const f = state.room.faf;
-        const idx = f.finalistIds.indexOf(playerId);
-        if (idx >= 0) {
-          f.finalistIds.splice(idx, 1);
+        const current = new Set(f.finalistIds || []);
+        if (current.has(playerId)) {
+          current.delete(playerId);
         } else {
-          if (f.finalistIds.length >= 2) {
+          if (current.size >= 2) {
             showToast('2 finalistes maximum ! Désélectionnez-en un.', 'warn');
             return;
           }
-          f.finalistIds.push(playerId);
+          current.add(playerId);
         }
+        f.finalistIds = Array.from(current);
         f.winnerId = null;
-        const nextStarter = f.finalistIds.length === 2 ? getTrailingFinalistId(state.room) : (f.finalistIds[0] || null);
-        resetFafQuestionState(f, nextStarter);
+        resetFafQuestionState(false);
         broadcastState();
       }
 
       function setFafStarter(playerId) {
         if (!state.room) return;
         const f = state.room.faf;
+        if (!(f.finalistIds || []).includes(playerId)) return;
         if (f.running || f.buzzedPlayerId) {
           showToast('Mettez en pause ou passez à la question suivante pour changer qui commence.', 'warn');
           return;
         }
-        if (!f.finalistIds.includes(playerId)) return;
-        resetFafQuestionState(f, playerId);
+        f.starterId = playerId;
+        f.handPlayerId = getFafZoneOwner(f, f.currentZoneIndex || 0);
+        broadcastState();
+      }
+
+      function setFafMode(modeKey) {
+        if (!state.room || !FAF_MODES[modeKey]) return;
+        const f = state.room.faf;
+        f.mode = modeKey;
+        resetFafQuestionState(true);
         broadcastState();
       }
 
@@ -971,46 +1085,38 @@
         broadcastState();
       }
 
-      function setFafMode(modeKey) {
-        if (!state.room || !FAF_MODES[modeKey]) return;
-        const f = state.room.faf;
-        if (f.running || f.buzzedPlayerId) {
-          showToast('Mettez en pause ou passez à la question suivante pour changer le chrono.', 'warn');
-          return;
-        }
-        f.mode = modeKey;
-        resetFafQuestionState(f, f.starterId);
-        broadcastState();
-      }
-
       function toggleFafCountdown() {
         if (!state.room) return;
         const f = state.room.faf;
-        if (f.finalistIds.length < 2) {
-          showToast('Sélectionnez d’abord 2 finalistes.', 'warn');
+        if ((f.finalistIds || []).length < 2) {
+          showToast("Sélectionnez d'abord 2 finalistes.", 'warn');
           return;
         }
-        if (!f.starterId || !f.finalistIds.includes(f.starterId)) {
-          showToast('Désignez d’abord qui a la main au départ.', 'warn');
-          return;
-        }
-        if (f.winnerId || f.timedOut) {
-          showToast('Passez à la question suivante.', 'info');
+        if (f.winnerId) {
+          showToast('La partie est terminée. Réinitialisez les scores pour rejouer.', 'warn');
           return;
         }
         if (f.buzzedPlayerId) {
-          showToast('Validez d’abord la réponse en cours (Bonne ou Mauvaise).', 'warn');
+          showToast("Validez ou refusez d'abord la réponse du joueur.", 'warn');
           return;
+        }
+        if (!f.starterId || !f.finalistIds.includes(f.starterId)) {
+          f.starterId = pickRecommendedStarter(state.room);
+          f.handPlayerId = f.starterId;
+        }
+        if (f.timedOut || f.remainingMs <= 0) {
+          resetFafQuestionState(true);
         }
         if (f.running) {
           f.remainingMs = Math.max(0, (f.endTimeMs || Date.now()) - Date.now());
           f.running = false;
           f.endTimeMs = null;
         } else {
-          if (!f.handPlayerId) f.handPlayerId = getScheduledFafOwner(f, f.currentPoints);
-          const rem = f.remainingMs > 0 ? f.remainingMs : (f.totalDurationMs || 20000);
+          if (!f.handPlayerId) {
+            f.handPlayerId = getFafZoneOwner(f, f.currentZoneIndex || 0);
+          }
           f.running = true;
-          f.endTimeMs = Date.now() + rem;
+          f.endTimeMs = Date.now() + f.remainingMs;
         }
         broadcastState();
       }
@@ -1018,72 +1124,78 @@
       function handleHostBuzzFaf(playerId) {
         if (!state.room || state.room.round !== 'faf') return;
         const f = state.room.faf;
-        // Buzzer strictement exclusif : uniquement le joueur qui a la main pendant que le chrono tourne
-        if (!f.running || f.buzzedPlayerId || f.timedOut || f.winnerId) return;
+        if (f.winnerId || f.timedOut) return;
+        if (!f.running) return;
+        if (f.buzzedPlayerId) return;
+        // Seul le finaliste ayant actuellement la main peut buzzer
         if (f.handPlayerId !== playerId) return;
 
-        f.remainingMs = Math.max(0, (f.endTimeMs || Date.now()) - Date.now());
-        f.currentPoints = getFafZoneFromRemaining(f.remainingMs, f.totalDurationMs);
+        const now = Date.now();
+        f.remainingMs = Math.max(0, (f.endTimeMs || now) - now);
+        const zone = getFafZoneFromRemaining(f.remainingMs, f.mode);
+        f.currentZoneIndex = zone.zoneIndex;
+        f.currentPoints = zone.points;
         f.running = false;
         f.endTimeMs = null;
         f.buzzedPlayerId = playerId;
-        f.buzzEventId = Date.now();
+        f.buzzEventId = now;
         broadcastState();
       }
 
       function judgeFaf(isCorrect) {
         if (!state.room) return;
         const f = state.room.faf;
-        const buzzedId = f.buzzedPlayerId;
-        if (!buzzedId) return;
+        const activeId = f.buzzedPlayerId;
+        if (!activeId) return;
 
         if (isCorrect) {
           const pts = f.currentPoints || 1;
           const target = f.targetScore || 12;
-          const p = state.room.players.find(pl => pl.id === buzzedId);
+          const p = state.room.players.find(pl => pl.id === activeId);
           if (p) {
             p.scoreFaf = (p.scoreFaf || 0) + pts;
-            if (p.scoreFaf >= target) f.winnerId = p.id;
+            if (p.scoreFaf >= target) {
+              f.winnerId = p.id;
+            }
           }
-          const nextStarter = getTrailingFinalistId(state.room);
-          resetFafQuestionState(f, nextStarter);
           sfx.correct();
+          resetFafQuestionState(false); // Pré-sélectionne le joueur mené au score
         } else {
-          // Mauvaise réponse : AUCUN blocage définitif, la main passe immédiatement à l'adversaire
-          // et le chrono reprend là où il s'était arrêté dans la zone en cours
-          const otherId = getOtherFinalistId(f, buzzedId);
-          const rem = Math.max(500, f.remainingMs || 0);
+          // Mauvaise réponse : perte immédiate de la main au profit de l'adversaire (sans blocage définitif)
+          const otherId = getFafOtherFinalist(f, activeId);
           f.buzzedPlayerId = null;
           f.handPlayerId = otherId;
-          f.remainingMs = rem;
-          f.running = true;
-          f.endTimeMs = Date.now() + rem;
           sfx.wrong();
+
+          if (f.remainingMs > 0) {
+            f.running = true;
+            f.endTimeMs = Date.now() + f.remainingMs;
+          } else {
+            f.running = false;
+            f.endTimeMs = null;
+            f.timedOut = true;
+          }
         }
         broadcastState();
       }
 
       function nextQuestionFaf() {
         if (!state.room) return;
-        const f = state.room.faf;
-        const nextStarter = f.finalistIds.length === 2 ? getTrailingFinalistId(state.room) : (f.finalistIds[0] || null);
-        resetFafQuestionState(f, nextStarter);
+        resetFafQuestionState(false);
         broadcastState();
       }
 
       function resetScoresFaf() {
         if (!state.room) return;
         state.room.players.forEach(p => { p.scoreFaf = 0; });
-        const f = state.room.faf;
-        f.winnerId = null;
-        const nextStarter = f.finalistIds[0] || null;
-        resetFafQuestionState(f, nextStarter);
+        state.room.faf.winnerId = null;
+        resetFafQuestionState(false);
         showToast('Scores Face-à-Face réinitialisés.', 'info');
         broadcastState();
       }
 
       // =========================================================================
-      // 6. BOUCLE DE TIMERS SYNCHRONISÉS (50ms, SANS RE-RENDER COMPLET DU DOM)
+      // 6. BOUCLE DE TIMERS LOCAUX (50 ms — FLUIDITÉ SANS RECONSTRUCTION DOM)
       // =========================================================================
       function startLocalTimerLoop() {
         if (state.localTimerInterval) clearInterval(state.localTimerInterval);
@@ -1092,16 +1204,18 @@
           if (!room) return;
           const now = getSyncedNow();
 
-          // 1) Chrono 4 à la suite (40s)
+          // 1) Chrono 4 à la suite
           if (room.round === '4als') {
             const f = room.fourALS;
             const remMs = f.running && f.endTimeMs
               ? Math.max(0, f.endTimeMs - now)
               : (f.remainingMs || 0);
             const sec = Math.ceil(remMs / 1000);
+
             document.querySelectorAll('[data-timer-4als]').forEach(el => {
               el.textContent = `${sec}s`;
             });
+
             if (f.running && sec <= 5 && sec > 0) {
               const key = `4als_${sec}`;
               if (state.lastTickKey !== key) {
@@ -1109,6 +1223,7 @@
                 sfx.tick();
               }
             }
+
             if (f.running && remMs <= 0) {
               const key = `4als_done_${f.endTimeMs}`;
               if (state.lastTimeoutKey !== key) {
@@ -1127,18 +1242,16 @@
           // 2) Chrono continu Face-à-Face (20s : 8/6/4/2 ou 30s : 12/9/6/3)
           if (room.round === 'faf') {
             const f = room.faf;
-            const totalMs = f.totalDurationMs || 20000;
+            const totalMs = f.totalDurationMs || getFafModeConfig(f.mode).totalMs;
             const remMs = f.running && f.endTimeMs
               ? Math.max(0, f.endTimeMs - now)
-              : (f.timedOut ? 0 : (f.remainingMs ?? totalMs));
+              : (f.remainingMs ?? totalMs);
 
-            // Mise à jour fluide du texte chrono (ex. 14.2s)
             const secText = `${(remMs / 1000).toFixed(1)}s`;
             document.querySelectorAll('[data-faf-timer]').forEach(el => {
               el.textContent = secText;
             });
 
-            // Mise à jour fluide de la barre globale & du curseur (0% -> 100% écoulé)
             const elapsedPct = Math.max(0, Math.min(100, ((totalMs - remMs) / totalMs) * 100));
             document.querySelectorAll('[data-faf-elapsed]').forEach(el => {
               el.style.width = `${elapsedPct}%`;
@@ -1147,25 +1260,26 @@
               el.style.left = `${elapsedPct}%`;
             });
 
-            // Détection de changement de zone ou fin de temps côté Animateur
-            if (f.running && f.endTimeMs && state.view === 'host') {
-              const hostRem = Math.max(0, f.endTimeMs - Date.now());
-              if (hostRem <= 0) {
-                sfx.timeout();
+            // Autorité Animateur pour les passages de zone et fin du chrono
+            if (state.view === 'host' && f.running && f.endTimeMs) {
+              if (remMs <= 0) {
                 f.running = false;
-                f.endTimeMs = null;
                 f.remainingMs = 0;
-                f.currentPoints = 1;
+                f.endTimeMs = null;
                 f.timedOut = true;
+                f.currentZoneIndex = 3;
+                f.currentPoints = 1;
+                sfx.timeout();
                 broadcastState();
               } else {
-                const newZone = getFafZoneFromRemaining(hostRem, totalMs);
-                if (newZone !== f.currentPoints) {
+                const zone = getFafZoneFromRemaining(remMs, f.mode);
+                if (zone.zoneIndex !== f.currentZoneIndex) {
+                  f.currentZoneIndex = zone.zoneIndex;
+                  f.currentPoints = zone.points;
+                  f.remainingMs = remMs;
+                  // Au changement de zone, la main revient au titulaire prévu de la nouvelle zone
+                  f.handPlayerId = getFafZoneOwner(f, zone.zoneIndex);
                   sfx.step();
-                  f.remainingMs = hostRem;
-                  f.currentPoints = newZone;
-                  // La main passe au titulaire naturel de la nouvelle zone
-                  f.handPlayerId = getScheduledFafOwner(f, newZone);
                   broadcastState();
                 }
               }
@@ -1177,6 +1291,10 @@
       // =========================================================================
       // 7. RENDU DES VUES (ACCUEIL, ANIMATEUR, JOUEUR)
       // =========================================================================
+      function renderOnlineDot(online) {
+        return `<span title="${online ? 'En ligne' : 'Hors-ligne'}" class="inline-block w-2.5 h-2.5 rounded-full shrink-0 ${online ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-slate-500'}"></span>`;
+      }
+
       function render() {
         const root = document.getElementById('app');
         if (!root) return;
@@ -1186,13 +1304,11 @@
           bindLandingEvents();
           return;
         }
-
         if (state.view === 'host' && state.room) {
           root.innerHTML = renderHost(state.room);
           bindHostEvents();
           return;
         }
-
         if (state.view === 'player' && state.room) {
           root.innerHTML = renderPlayer(state.room);
           bindPlayerEvents();
@@ -1205,7 +1321,7 @@
             <div class="w-full max-w-4xl space-y-6">
               <div class="text-center">
                 <div class="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-amber-400/15 border border-amber-400/40 text-amber-300 text-xs font-black uppercase tracking-widest mb-4">
-                  Plateau TV • Temps réel (100% autonome)
+                  Plateau TV • Temps réel (P2P)
                 </div>
                 <h1 class="text-4xl sm:text-6xl font-black tracking-tight text-white">
                   QPUC <span class="text-transparent bg-clip-text bg-gradient-to-r from-amber-300 to-yellow-500">Live</span>
@@ -1222,12 +1338,12 @@
                     <div class="w-12 h-12 rounded-2xl bg-cyan-500/20 border border-cyan-400/40 flex items-center justify-center text-2xl mb-4">🎙️</div>
                     <h2 class="text-2xl font-black text-white mb-2">Animateur</h2>
                     <p class="text-slate-300 text-sm mb-6">
-                      Créez un salon, projetez le QR code et pilotez les 3 manches : 9 points gagnants, 4 à la suite et Face-à-Face.
+                      Créez un salon, affichez le QR code sur votre écran et pilotez les 3 manches officielles : 9 points gagnants, 4 à la suite et Face-à-Face.
                     </p>
                   </div>
                   <button id="btn-create-room" ${state.isBusy ? 'disabled' : ''}
                     class="w-full py-4 rounded-2xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-50 text-white font-black text-lg shadow-lg transition">
-                    ${state.isBusy ? 'Création…' : 'Créer une partie (Animateur)'}
+                    ${state.isBusy ? 'Création du salon…' : 'Créer une partie (Animateur)'}
                   </button>
                 </div>
 
@@ -1241,18 +1357,18 @@
                   <div class="space-y-3">
                     <div>
                       <label class="block text-xs font-bold uppercase tracking-wider text-slate-400 mb-1">Code de la salle</label>
-                      <input id="join-code" type="text" maxlength="4" placeholder="ABCD" value="${escapeHtml(state.prefillCode || '')}"
+                      <input id="join-code" type="text" maxlength="4" placeholder="ABCD" value="${escapeHtml(state.prefillCode || state.roomCode || '')}"
                         class="w-full px-4 py-3 rounded-xl bg-slate-950/80 border border-slate-700 focus:border-amber-400 text-white text-center text-2xl font-black tracking-[0.25em] uppercase focus:outline-none" />
                     </div>
                     <div>
                       <label class="block text-xs font-bold uppercase tracking-wider text-slate-400 mb-1">Votre prénom</label>
-                      <input id="join-name" type="text" maxlength="20" placeholder="Ex : Lucas"
+                      <input id="join-name" type="text" maxlength="20" placeholder="Ex : Lucas" value="${escapeHtml(state.playerName || '')}"
                         class="w-full px-4 py-3 rounded-xl bg-slate-950/80 border border-slate-700 focus:border-amber-400 text-white text-lg font-bold focus:outline-none" />
                     </div>
                     ${state.joinError ? `<p class="text-xs font-bold text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-xl px-3 py-2">${escapeHtml(state.joinError)}</p>` : ''}
                     <button id="btn-join-room" ${state.isBusy ? 'disabled' : ''}
                       class="w-full py-4 rounded-2xl bg-gradient-to-r from-amber-400 to-orange-500 hover:from-amber-300 hover:to-orange-400 disabled:opacity-50 text-slate-950 font-black text-lg shadow-lg transition">
-                      ${state.isBusy ? 'Connexion…' : 'Rejoindre (Joueur)'}
+                      ${state.isBusy ? 'Connexion en cours…' : 'Rejoindre (Joueur)'}
                     </button>
                   </div>
                 </div>
@@ -1291,6 +1407,7 @@
         }
       }
 
+      // --- VUE ANIMATEUR ---
       function renderHost(room) {
         const players = room.players || [];
         return `
@@ -1357,39 +1474,73 @@
         `;
       }
 
-      function renderOnlineDot(online) {
-        return `<span title="${online ? 'En ligne' : 'Hors ligne'}" class="inline-block w-2.5 h-2.5 rounded-full shrink-0 ${online ? 'bg-emerald-400 shadow-[0_0_8px_#34d399]' : 'bg-slate-500'}"></span>`;
-      }
-
       function renderHost9PG(room) {
         const players = room.players || [];
         const n = room.ninePG || {};
+        const qualifiedIds = n.qualifiedIds || [];
         const activePlayer = players.find(p => p.id === n.activeBuzzerId);
+        const finished = is9PGRoundFinished(room);
+        const qualifiedPlayers = qualifiedIds
+          .map(id => players.find(p => p.id === id))
+          .filter(Boolean);
+        const eliminatedPlayers = players.filter(p => (p.score9pg || 0) < 9);
 
         return `
           <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             ${players.map(p => {
               const isActive = p.id === n.activeBuzzerId;
               const isLocked = (n.lockedOutIds || []).includes(p.id);
-              const qualified = (p.score9pg || 0) >= 9;
+              const score = Math.min(9, p.score9pg || 0);
+              const qualified = score >= 9;
+              const qRank = qualifiedIds.indexOf(p.id) + 1;
+              const pct = Math.min(100, (score / 9) * 100);
               return `
-                <div class="glass-panel rounded-3xl p-5 border-2 transition relative ${isActive ? 'border-amber-400 bg-amber-500/15 scale-[1.02]' : isLocked ? 'border-rose-500/40 opacity-60' : 'border-cyan-400/20'}">
+                <div class="glass-panel rounded-3xl p-5 border-2 transition relative ${qualified ? 'border-emerald-400 bg-emerald-500/15' : isActive ? 'border-amber-400 bg-amber-500/15 scale-[1.02]' : isLocked ? 'border-rose-500/40 opacity-60' : 'border-cyan-400/20'}">
                   <div class="flex items-center justify-between gap-2 mb-2">
                     <div class="flex items-center gap-2 min-w-0">
                       ${renderOnlineDot(p.online)}
                       <span class="text-lg font-black text-white truncate">${escapeHtml(p.name)}</span>
                     </div>
                     <div class="flex items-center gap-1.5 shrink-0">
-                      ${qualified ? '<span class="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 text-[10px] font-black uppercase">Qualifié</span>' : ''}
+                      ${qualified ? `<span class="px-2 py-0.5 rounded-full bg-emerald-500/25 border border-emerald-400/60 text-emerald-200 text-[10px] font-black uppercase">QUALIFIÉ${qRank > 0 ? ' #' + qRank : ''}</span>` : ''}
                       <button data-remove-player="${p.id}" title="Retirer ce joueur" class="w-6 h-6 rounded-full bg-slate-800/80 hover:bg-rose-500/30 text-slate-400 hover:text-rose-300 text-xs font-black transition">×</button>
                     </div>
                   </div>
-                  <div class="text-5xl font-black ${qualified ? 'text-emerald-300' : 'text-amber-300'}">${p.score9pg || 0}</div>
-                  <div class="text-xs text-slate-400 font-semibold mt-1">/ 9 points</div>
+                  <div class="text-5xl font-black ${qualified ? 'text-emerald-300' : 'text-amber-300'}">${score}</div>
+                  <div class="h-2 rounded-full bg-slate-800 overflow-hidden mt-3 mb-1">
+                    <div class="h-full transition-all ${qualified ? 'bg-emerald-400' : 'bg-gradient-to-r from-amber-400 to-yellow-300'}" style="width:${pct}%"></div>
+                  </div>
+                  <div class="text-xs font-semibold ${qualified ? 'text-emerald-300' : 'text-slate-400'}">${qualified ? '9 / 9 — Qualifié !' : `${score} / 9 points`}</div>
                 </div>
               `;
             }).join('')}
           </section>
+
+          ${finished ? `
+            <section class="glass-panel rounded-3xl p-6 border-2 border-emerald-400/70 bg-emerald-950/35 space-y-4">
+              <div class="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <div class="text-xs font-black uppercase tracking-widest text-emerald-300">Manche 1 terminée</div>
+                  <h3 class="text-2xl font-black text-white">Manche 9 points gagnants terminée !</h3>
+                </div>
+                <button id="btn-9pg-to-4als" class="px-6 py-3.5 rounded-2xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-black text-base shadow-lg transition">
+                  Passer au 4 à la suite →
+                </button>
+              </div>
+              <div class="flex flex-wrap gap-2 text-sm">
+                ${qualifiedPlayers.map((p, i) => `
+                  <span class="px-3 py-1.5 rounded-xl bg-emerald-500/20 border border-emerald-400/50 text-emerald-200 font-black">
+                    #${i + 1} ${escapeHtml(p.name)}
+                  </span>
+                `).join('')}
+                ${eliminatedPlayers.map(p => `
+                  <span class="px-3 py-1.5 rounded-xl bg-rose-500/15 border border-rose-400/40 text-rose-300 font-bold">
+                    Éliminé : ${escapeHtml(p.name)} (${p.score9pg || 0}/9)
+                  </span>
+                `).join('')}
+              </div>
+            </section>
+          ` : ''}
 
           <section class="glass-panel rounded-3xl p-6 space-y-6">
             <div class="flex flex-wrap items-center justify-between gap-4">
@@ -1412,6 +1563,8 @@
               ${activePlayer ? `
                 <div class="text-xs font-black uppercase tracking-widest text-amber-300 mb-1">A la main !</div>
                 <div class="text-4xl font-black text-white">${escapeHtml(activePlayer.name)}</div>
+              ` : finished ? `
+                <div class="text-lg font-bold text-emerald-300">Tous les qualifiés sont connus.</div>
               ` : `
                 <div class="text-lg font-bold text-slate-400">En attente d'un buzz…</div>
               `}
@@ -1424,7 +1577,7 @@
               <button id="btn-9pg-bad" ${!activePlayer ? 'disabled' : ''} class="py-4 rounded-2xl bg-rose-500 hover:bg-rose-400 disabled:opacity-40 text-white font-black transition">
                 ✗ Mauvaise réponse
               </button>
-              <button id="btn-9pg-next" class="py-4 rounded-2xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black transition">
+              <button id="btn-9pg-next" ${finished ? 'disabled' : ''} class="py-4 rounded-2xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 font-black transition">
                 Question suivante
               </button>
               <button id="btn-9pg-reset" class="py-4 rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600/50 font-bold transition">
@@ -1445,19 +1598,23 @@
           <section class="grid grid-cols-1 lg:grid-cols-3 gap-6">
             <div class="glass-panel rounded-3xl p-6 space-y-3">
               <div class="text-xs font-black uppercase tracking-widest text-cyan-300">Joueurs</div>
-              ${players.map(p => `
-                <div class="flex items-center gap-2">
-                  <button data-4als-player="${p.id}"
-                    class="flex-1 p-4 rounded-2xl border-2 text-left flex items-center justify-between transition ${p.id === f.activePlayerId ? 'bg-cyan-500/20 border-cyan-400' : 'bg-slate-950/50 border-slate-700/60 hover:border-slate-500'}">
-                    <span class="flex items-center gap-2 font-black text-white min-w-0">
-                      ${renderOnlineDot(p.online)}
-                      <span class="truncate">${escapeHtml(p.name)}</span>
-                    </span>
-                    <span class="text-xs font-black px-2.5 py-1 rounded-full bg-amber-400/15 text-amber-300 shrink-0">Record : ${p.best4als || 0}/4</span>
-                  </button>
-                  <button data-remove-player="${p.id}" title="Retirer ce joueur" class="w-8 h-8 rounded-xl bg-slate-800/80 hover:bg-rose-500/30 text-slate-400 hover:text-rose-300 text-sm font-black transition shrink-0">×</button>
-                </div>
-              `).join('')}
+              ${players.map(p => {
+                const qualified9pg = (p.score9pg || 0) >= 9;
+                return `
+                  <div class="flex items-center gap-2">
+                    <button data-4als-player="${p.id}"
+                      class="flex-1 p-4 rounded-2xl border-2 text-left flex items-center justify-between gap-2 transition ${p.id === f.activePlayerId ? 'bg-cyan-500/20 border-cyan-400' : 'bg-slate-950/50 border-slate-700/60 hover:border-slate-500'}">
+                      <span class="flex items-center gap-2 font-black text-white min-w-0">
+                        ${renderOnlineDot(p.online)}
+                        <span class="truncate">${escapeHtml(p.name)}</span>
+                        ${qualified9pg ? '<span class="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 text-[10px] font-black uppercase shrink-0">Qualifié 9PG</span>' : ''}
+                      </span>
+                      <span class="text-xs font-black px-2.5 py-1 rounded-full bg-amber-400/15 text-amber-300 shrink-0">Record : ${p.best4als || 0}/4</span>
+                    </button>
+                    <button data-remove-player="${p.id}" title="Retirer ce joueur" class="w-8 h-8 rounded-xl bg-slate-800/80 hover:bg-rose-500/30 text-slate-400 hover:text-rose-300 text-sm font-black transition shrink-0">×</button>
+                  </div>
+                `;
+              }).join('')}
             </div>
 
             <div class="glass-panel rounded-3xl p-6 flex flex-col items-center justify-center">
@@ -1476,7 +1633,7 @@
             <div class="glass-panel rounded-3xl p-6 flex flex-col justify-between gap-4">
               <div class="text-center bg-slate-950/70 rounded-2xl p-5 border border-slate-700/60">
                 <div class="text-xs font-black uppercase tracking-widest text-slate-400 mb-1">Chrono</div>
-                <div data-timer-4als class="text-6xl font-black text-amber-300">${Math.ceil((f.remainingMs ?? 40000) / 1000)}s</div>
+                <div data-timer-4als class="text-6xl font-black text-amber-300 tabular-nums">${Math.ceil((f.remainingMs ?? 40000) / 1000)}s</div>
               </div>
               <div class="grid grid-cols-2 gap-3">
                 <button id="btn-4als-toggle" ${!activePlayer ? 'disabled' : ''} class="py-3.5 rounded-2xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 font-black transition">
@@ -1500,45 +1657,91 @@
       function renderFafProportionalBar(room) {
         const players = room.players || [];
         const f = room.faf || {};
-        const cfg = FAF_MODES[f.mode] || FAF_MODES['20s'];
+        const cfg = getFafModeConfig(f.mode);
         const totalMs = f.totalDurationMs || cfg.totalMs;
         const remMs = f.running && f.endTimeMs
           ? Math.max(0, f.endTimeMs - getSyncedNow())
-          : (f.timedOut ? 0 : (f.remainingMs ?? totalMs));
+          : (f.remainingMs ?? totalMs);
         const elapsedPct = Math.max(0, Math.min(100, ((totalMs - remMs) / totalMs) * 100));
 
-        const zoneMeta = [
-          { pt: 4, width: '40%', sec: cfg.zones[0] },
-          { pt: 3, width: '30%', sec: cfg.zones[1] },
-          { pt: 2, width: '20%', sec: cfg.zones[2] },
-          { pt: 1, width: '10%', sec: cfg.zones[3] }
-        ];
+        const widths = [40, 30, 20, 10];
+        const ptsArr = [4, 3, 2, 1];
+        const hasTwo = (f.finalistIds || []).length === 2;
 
         return `
           <div class="space-y-2">
-            <div class="relative rounded-2xl overflow-hidden border-2 border-cyan-400/30 bg-slate-950/90 flex h-20 sm:h-24 select-none">
-              ${zoneMeta.map((z, idx) => {
-                const ownerId = getScheduledFafOwner(f, z.pt);
+            <!-- Barre proportionnelle 40% | 30% | 20% | 10% -->
+            <div class="relative rounded-2xl overflow-hidden border border-cyan-400/35 bg-slate-950/90 h-20 flex select-none">
+              ${ptsArr.map((pt, idx) => {
+                const isCurrent = f.currentZoneIndex === idx && !f.timedOut;
+                const isPassed = idx < (f.currentZoneIndex || 0) || f.timedOut;
+                const ownerId = hasTwo ? getFafZoneOwner(f, idx) : null;
                 const owner = players.find(p => p.id === ownerId);
-                const isCurrent = f.currentPoints === z.pt && !f.timedOut;
-                const isPast = f.timedOut || z.pt > f.currentPoints;
+                const ownerFirst = owner ? owner.name.slice(0, 8) : '';
+                const bgClass = isCurrent
+                  ? 'bg-gradient-to-b from-amber-400/30 to-amber-500/15 border-amber-300/60'
+                  : isPassed
+                    ? 'bg-slate-900/90 opacity-45'
+                    : idx % 2 === 0
+                      ? 'bg-cyan-950/60'
+                      : 'bg-blue-950/60';
                 return `
-                  <div style="width:${z.width}"
-                    class="relative h-full flex flex-col items-center justify-center px-1 transition ${idx > 0 ? 'border-l border-slate-700/80' : ''} ${isCurrent ? 'bg-amber-400/20' : isPast ? 'bg-slate-900/60 opacity-50' : 'bg-slate-900/30'}">
-                    <span class="text-xl sm:text-2xl font-black leading-none ${isCurrent ? 'text-amber-300 scale-110' : isPast ? 'text-slate-600' : 'text-white'}">${z.pt}</span>
-                    <span class="text-[10px] font-bold ${isCurrent ? 'text-cyan-200' : 'text-slate-400'}">${z.sec}s</span>
-                    <span class="text-[10px] font-black truncate max-w-full mt-0.5 ${isCurrent ? 'text-amber-200' : 'text-slate-400'}">
-                      ${owner ? escapeHtml(owner.name.slice(0, 8)) : '—'}
-                    </span>
+                  <div style="width:${widths[idx]}%" class="relative h-full flex flex-col items-center justify-center border-r last:border-r-0 border-slate-700/80 px-1 transition ${bgClass}">
+                    <span class="text-xl sm:text-2xl font-black leading-none ${isCurrent ? 'text-amber-300 scale-110' : 'text-white'}">${pt}</span>
+                    <span class="text-[10px] font-bold text-slate-300 leading-tight mt-0.5">${cfg.zones[idx]}s</span>
+                    ${ownerFirst ? `<span class="text-[9px] sm:text-[10px] font-black uppercase tracking-tight truncate max-w-full ${isCurrent ? 'text-amber-200' : 'text-cyan-300/80'}">${escapeHtml(ownerFirst)}</span>` : ''}
                   </div>
                 `;
               }).join('')}
 
               <!-- Voile de progression écoulée -->
-              <div data-faf-elapsed class="pointer-events-none absolute inset-y-0 left-0 bg-cyan-400/20" style="width:${elapsedPct}%"></div>
-              <!-- Curseur lumineux -->
-              <div data-faf-cursor class="pointer-events-none absolute inset-y-0 w-1 bg-amber-300 shadow-[0_0_12px_#fbbf24]" style="left:${elapsedPct}%"></div>
+              <div data-faf-elapsed class="pointer-events-none absolute inset-y-0 left-0 bg-slate-950/55 transition-none" style="width:${elapsedPct}%"></div>
+              <!-- Curseur vertical fluide -->
+              <div data-faf-cursor class="pointer-events-none absolute inset-y-0 w-1 bg-amber-300 shadow-[0_0_12px_#fcd34d]" style="left:${elapsedPct}%"></div>
             </div>
+          </div>
+        `;
+      }
+
+      function renderFinalistCard(player, faf, slot) {
+        if (!player) {
+          return `
+            <div class="rounded-3xl p-6 border-2 border-dashed border-slate-700 text-center text-slate-500 font-bold">
+              Sélectionnez le finaliste ${slot}
+            </div>
+          `;
+        }
+        const target = faf.targetScore || 12;
+        const isBuzzed = player.id === faf.buzzedPlayerId;
+        const hasHand = player.id === faf.handPlayerId && !faf.timedOut && !faf.winnerId;
+        const score = player.scoreFaf || 0;
+        const pct = Math.min(100, (score / target) * 100);
+
+        let cardClass = 'bg-slate-950/60 border-slate-700';
+        let badgeHtml = '';
+        if (faf.winnerId === player.id) {
+          cardClass = 'bg-amber-500/20 border-amber-400 winner-glow';
+          badgeHtml = '<span class="px-2.5 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[10px] font-black uppercase">🏆 CHAMPION</span>';
+        } else if (isBuzzed) {
+          cardClass = 'bg-amber-500/20 border-amber-400 scale-[1.02]';
+          badgeHtml = '<span class="px-2.5 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[10px] font-black uppercase animate-pulse">A BUZZÉ !</span>';
+        } else if (hasHand) {
+          cardClass = 'bg-cyan-500/15 border-cyan-400';
+          badgeHtml = '<span class="px-2.5 py-0.5 rounded-full bg-cyan-400/20 border border-cyan-300/60 text-cyan-200 text-[10px] font-black uppercase">A LA MAIN</span>';
+        }
+
+        return `
+          <div class="rounded-3xl p-6 border-2 text-center transition ${cardClass}">
+            <div class="flex items-center justify-center gap-2 mb-1">
+              ${renderOnlineDot(player.online)}
+              <span class="text-xl font-black text-white truncate">${escapeHtml(player.name)}</span>
+            </div>
+            <div class="h-5 mb-2 flex items-center justify-center">${badgeHtml}</div>
+            <div class="text-6xl font-black text-amber-300 mb-3">${score}</div>
+            <div class="h-3 rounded-full bg-slate-800 overflow-hidden mb-1">
+              <div class="h-full bg-gradient-to-r from-amber-400 to-yellow-300 transition-all" style="width:${pct}%"></div>
+            </div>
+            <div class="text-xs font-bold text-slate-400">Objectif : ${target} pts</div>
           </div>
         `;
       }
@@ -1547,105 +1750,118 @@
         const players = room.players || [];
         const f = room.faf || {};
         const finalists = (f.finalistIds || []).map(id => players.find(p => p.id === id)).filter(Boolean);
-        const handPlayer = players.find(p => p.id === f.handPlayerId);
         const buzzedPlayer = players.find(p => p.id === f.buzzedPlayerId);
+        const handPlayer = players.find(p => p.id === f.handPlayerId);
         const target = f.targetScore || 12;
-        const canChangeSetup = !f.running && !f.buzzedPlayerId;
-        const totalMs = f.totalDurationMs || 20000;
-        const remMs = f.running && f.endTimeMs
-          ? Math.max(0, f.endTimeMs - getSyncedNow())
-          : (f.timedOut ? 0 : (f.remainingMs ?? totalMs));
 
         return `
           <section class="glass-panel rounded-3xl p-6 space-y-6">
-            <div class="flex flex-wrap items-center justify-between gap-3">
+            <!-- En-tête + réglages officiel (seuil 9/12/15 & chrono 20s/30s) -->
+            <div class="flex flex-wrap items-center justify-between gap-4">
               <div>
                 <div class="text-xs font-black uppercase tracking-widest text-amber-300">Manche 3 • Objectif ${target} points</div>
                 <h2 class="text-2xl font-black text-white">Face-à-Face / Jeu décisif</h2>
               </div>
-              <div class="flex flex-wrap items-center gap-2">
-                <!-- Sélecteur seuil de victoire -->
-                <div class="flex items-center gap-1 bg-slate-950/70 p-1 rounded-xl border border-slate-700/70">
-                  <span class="text-[11px] font-bold text-slate-400 px-1.5">Objectif :</span>
-                  ${[9, 12, 15].map(s => `
-                    <button data-faf-target="${s}"
-                      class="px-2.5 py-1 rounded-lg text-xs font-black transition ${target === s ? 'bg-amber-400 text-slate-950' : 'text-slate-300 hover:bg-slate-800'}">
-                      ${s}
-                    </button>
-                  `).join('')}
-                </div>
-                <!-- Sélecteur mode chrono 20s / 30s -->
+              <div class="flex flex-wrap items-center gap-3">
                 <div class="flex items-center gap-1 bg-slate-950/70 p-1 rounded-xl border border-slate-700/70">
                   ${Object.entries(FAF_MODES).map(([key, cfg]) => `
-                    <button data-faf-mode="${key}" ${!canChangeSetup ? 'disabled' : ''}
-                      class="px-2.5 py-1 rounded-lg text-xs font-black transition disabled:opacity-50 ${f.mode === key ? 'bg-cyan-500 text-slate-950' : 'text-slate-300 hover:bg-slate-800'}">
+                    <button data-faf-mode="${key}"
+                      class="px-2.5 py-1.5 rounded-lg text-xs font-black transition ${f.mode === key ? 'bg-cyan-500 text-slate-950' : 'text-slate-300 hover:bg-slate-800'}">
                       ${cfg.label}
                     </button>
                   `).join('')}
                 </div>
-                <!-- Sélection des 2 finalistes -->
-                ${players.map(p => {
-                  const selected = (f.finalistIds || []).includes(p.id);
-                  return `
-                    <div class="inline-flex items-center rounded-xl border overflow-hidden ${selected ? 'bg-amber-400 border-amber-300 text-slate-950' : 'bg-slate-900 border-slate-700 text-slate-300'}">
-                      <button data-faf-finalist="${p.id}" class="px-3 py-2 text-sm font-black flex items-center gap-1.5">
-                        ${renderOnlineDot(p.online)}
-                        <span>${selected ? '★ ' : ''}${escapeHtml(p.name)}</span>
-                      </button>
-                      <button data-remove-player="${p.id}" title="Retirer" class="px-2 py-2 text-xs font-black opacity-70 hover:opacity-100">×</button>
-                    </div>
-                  `;
-                }).join('')}
-              </div>
-            </div>
-
-            ${finalists.length === 2 ? `
-              <div class="flex flex-wrap items-center justify-center gap-3 bg-slate-950/60 border border-slate-700/70 rounded-2xl px-4 py-3">
-                <span class="text-xs font-black uppercase tracking-wider text-slate-400">Qui a la main au départ ?</span>
-                <div class="flex gap-2">
-                  ${finalists.map(p => `
-                    <button data-faf-starter="${p.id}" ${!canChangeSetup ? 'disabled' : ''}
-                      class="px-4 py-2 rounded-xl text-sm font-black border transition disabled:opacity-60 ${f.starterId === p.id ? 'bg-cyan-500 border-cyan-300 text-slate-950 shadow' : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500'}">
-                      ${f.starterId === p.id ? '▶ ' : ''}${escapeHtml(p.name)}
+                <div class="flex items-center gap-1 bg-slate-950/70 p-1 rounded-xl border border-slate-700/70">
+                  <span class="text-[10px] font-bold uppercase text-slate-400 px-1.5">Seuil</span>
+                  ${[9, 12, 15].map(sc => `
+                    <button data-faf-target="${sc}"
+                      class="px-2.5 py-1.5 rounded-lg text-xs font-black transition ${target === sc ? 'bg-amber-400 text-slate-950' : 'text-slate-300 hover:bg-slate-800'}">
+                      ${sc}
                     </button>
                   `).join('')}
                 </div>
               </div>
-            ` : ''}
+            </div>
 
-            <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 items-center">
-              ${renderFinalistCard(finalists[0], f, 1)}
+            <!-- Sélection des 2 finalistes -->
+            <div class="flex flex-wrap items-center justify-between gap-3 bg-slate-950/50 rounded-2xl p-4 border border-slate-700/60">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-xs font-black uppercase tracking-wider text-slate-400 mr-1">Finalistes :</span>
+                ${players.map(p => {
+                  const selected = (f.finalistIds || []).includes(p.id);
+                  return `
+                    <button data-faf-finalist="${p.id}"
+                      class="px-3.5 py-2 rounded-xl text-sm font-black border transition ${selected ? 'bg-amber-400 border-amber-300 text-slate-950' : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500'}">
+                      ${selected ? '★ ' : ''}${escapeHtml(p.name)}
+                    </button>
+                  `;
+                }).join('')}
+              </div>
 
-              <div class="bg-slate-950/80 rounded-3xl p-5 border border-cyan-400/30 text-center space-y-4">
-                <div class="flex items-center justify-between px-1">
-                  <span class="text-xs font-black uppercase tracking-widest text-cyan-300">Zone : ${f.currentPoints || 4} pt${(f.currentPoints || 4) > 1 ? 's' : ''}</span>
-                  <span data-faf-timer class="text-2xl font-black text-amber-300 tabular-nums">${(remMs / 1000).toFixed(1)}s</span>
+              ${finalists.length === 2 ? `
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="text-xs font-black uppercase tracking-wider text-cyan-300">Qui commence :</span>
+                  ${finalists.map(p => `
+                    <button data-faf-starter="${p.id}"
+                      class="px-3 py-1.5 rounded-xl text-xs font-black border transition ${f.starterId === p.id ? 'bg-cyan-500 border-cyan-300 text-slate-950' : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500'}">
+                      ${escapeHtml(p.name)}
+                    </button>
+                  `).join('')}
                 </div>
+              ` : ''}
+            </div>
+
+            <!-- Cartes des finalistes + Barre proportionnelle centrale -->
+            <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-center">
+              <div class="lg:col-span-3">
+                ${renderFinalistCard(finalists[0], f, 1)}
+              </div>
+
+              <div class="lg:col-span-6 bg-slate-950/75 rounded-3xl p-5 border border-cyan-400/30 space-y-4">
+                <div class="flex items-center justify-between gap-2">
+                  <div>
+                    <div class="text-[11px] font-black uppercase tracking-widest text-cyan-300">Palier en jeu</div>
+                    <div class="text-2xl font-black text-amber-300">${f.currentPoints || 4} point${(f.currentPoints || 4) > 1 ? 's' : ''}</div>
+                  </div>
+                  <div class="text-right">
+                    <div class="text-[11px] font-black uppercase tracking-widest text-slate-400">Chrono continu</div>
+                    <div data-faf-timer class="text-4xl font-black text-white tabular-nums">${((f.remainingMs ?? f.totalDurationMs ?? 20000) / 1000).toFixed(1)}s</div>
+                  </div>
+                </div>
+
                 ${renderFafProportionalBar(room)}
-                <div class="text-sm font-black">
+
+                <div class="text-center text-sm font-bold pt-1 ${buzzedPlayer ? 'text-amber-300' : f.timedOut ? 'text-rose-400' : 'text-slate-200'}">
                   ${buzzedPlayer
-                    ? `<span class="text-amber-300">🔔 ${escapeHtml(buzzedPlayer.name)} répond !</span>`
+                    ? `🔔 ${escapeHtml(buzzedPlayer.name)} a buzzé pour ${f.currentPoints} pt${f.currentPoints > 1 ? 's' : ''} !`
                     : f.timedOut
-                      ? `<span class="text-rose-400">⏱ Temps écoulé !</span>`
-                      : handPlayer
-                        ? `<span class="text-cyan-300">Main à ${escapeHtml(handPlayer.name)}</span> ${f.running ? '<span class="text-slate-400 font-semibold">(en cours)</span>' : '<span class="text-slate-500 font-semibold">(en pause)</span>'}`
-                        : `<span class="text-slate-400">Sélectionnez 2 finalistes</span>`
-                  }
+                      ? '⏱️ Temps écoulé — 0 point attribué.'
+                      : finalists.length < 2
+                        ? 'Sélectionnez 2 finalistes pour démarrer.'
+                        : handPlayer
+                          ? `Main à <span class="text-cyan-300 font-black">${escapeHtml(handPlayer.name)}</span> ${f.running ? '(décompte en cours)' : '(prêt)'}`
+                          : 'Prêt'}
                 </div>
               </div>
 
-              ${renderFinalistCard(finalists[1], f, 2)}
+              <div class="lg:col-span-3">
+                ${renderFinalistCard(finalists[1], f, 2)}
+              </div>
             </div>
 
+            <!-- Boutons de contrôle Animateur -->
             <div class="grid grid-cols-2 lg:grid-cols-5 gap-3">
-              <button id="btn-faf-toggle" ${finalists.length < 2 || f.buzzedPlayerId || f.timedOut || f.winnerId ? 'disabled' : ''} class="py-4 rounded-2xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 font-black transition">
-                ${f.running ? '⏸ Pause' : '▶ Lancer chrono'}
+              <button id="btn-faf-toggle" ${finalists.length < 2 || Boolean(buzzedPlayer) || Boolean(f.winnerId) ? 'disabled' : ''}
+                class="py-4 rounded-2xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 font-black transition">
+                ${f.running ? '⏸ Pause' : f.timedOut ? '↺ Relancer' : '▶ Lancer décompte'}
               </button>
-              <button id="btn-faf-good" ${!buzzedPlayer ? 'disabled' : ''} class="py-4 rounded-2xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-black transition">
+              <button id="btn-faf-good" ${!buzzedPlayer ? 'disabled' : ''}
+                class="py-4 rounded-2xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-black transition">
                 ✓ Bonne (+${f.currentPoints || 4})
               </button>
-              <button id="btn-faf-bad" ${!buzzedPlayer ? 'disabled' : ''} class="py-4 rounded-2xl bg-rose-500 hover:bg-rose-400 disabled:opacity-40 text-white font-black transition">
-                ✗ Mauvaise (Passer)
+              <button id="btn-faf-bad" ${!buzzedPlayer ? 'disabled' : ''}
+                class="py-4 rounded-2xl bg-rose-500 hover:bg-rose-400 disabled:opacity-40 text-white font-black transition">
+                ✗ Mauvaise (Perd main)
               </button>
               <button id="btn-faf-next" class="py-4 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black transition">
                 Question suiv.
@@ -1658,49 +1874,17 @@
         `;
       }
 
-      function renderFinalistCard(player, faf, slot) {
-        if (!player) {
-          return `
-            <div class="rounded-3xl p-6 border-2 border-dashed border-slate-700 text-center text-slate-500 font-bold">
-              Sélectionnez le finaliste ${slot}
-            </div>
-          `;
-        }
-        const isBuzzed = player.id === faf.buzzedPlayerId;
-        const hasHand = player.id === faf.handPlayerId && !faf.timedOut && !faf.winnerId;
-        const score = player.scoreFaf || 0;
-        const target = faf.targetScore || 12;
-        const pct = Math.min(100, (score / target) * 100);
-        return `
-          <div class="rounded-3xl p-6 border-2 text-center transition ${isBuzzed ? 'bg-amber-500/20 border-amber-400 scale-[1.03] shadow-xl' : hasHand ? 'bg-cyan-500/15 border-cyan-400 scale-[1.01]' : 'bg-slate-950/60 border-slate-700'}">
-            <div class="h-6 mb-1">
-              ${isBuzzed
-                ? '<span class="px-2.5 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[11px] font-black uppercase">🔔 Répond !</span>'
-                : hasHand
-                  ? '<span class="px-2.5 py-0.5 rounded-full bg-cyan-400/20 border border-cyan-400/50 text-cyan-300 text-[11px] font-black uppercase">A la main</span>'
-                  : ''
-              }
-            </div>
-            <div class="flex items-center justify-center gap-2 text-xl font-black text-white mb-1">
-              ${renderOnlineDot(player.online)}
-              <span>${escapeHtml(player.name)}</span>
-            </div>
-            <div class="text-6xl font-black text-amber-300 mb-3">${score}</div>
-            <div class="h-3 rounded-full bg-slate-800 overflow-hidden mb-1">
-              <div class="h-full bg-gradient-to-r from-amber-400 to-yellow-300 transition-all" style="width:${pct}%"></div>
-            </div>
-            <div class="text-xs font-bold text-slate-400">Objectif : ${target} pts</div>
-          </div>
-        `;
-      }
-
       function bindHostEvents() {
         document.querySelectorAll('[data-switch-round]').forEach(btn => {
           btn.onclick = () => switchRound(btn.dataset.switchRound);
         });
         document.querySelectorAll('[data-remove-player]').forEach(btn => {
-          btn.onclick = () => removePlayer(btn.dataset.removePlayer);
+          btn.onclick = (e) => {
+            e.stopPropagation();
+            removePlayer(btn.dataset.removePlayer);
+          };
         });
+
         const qrBtn = document.getElementById('btn-show-qr');
         if (qrBtn) qrBtn.onclick = () => openQrModal(state.roomCode);
         const inlineCopy = document.getElementById('btn-inline-copy-link');
@@ -1720,6 +1904,7 @@
         const b9b = document.getElementById('btn-9pg-bad'); if (b9b) b9b.onclick = () => judge9PG(false);
         const b9n = document.getElementById('btn-9pg-next'); if (b9n) b9n.onclick = nextQuestion9PG;
         const b9r = document.getElementById('btn-9pg-reset'); if (b9r) b9r.onclick = resetScores9PG;
+        const b9to4 = document.getElementById('btn-9pg-to-4als'); if (b9to4) b9to4.onclick = () => switchRound('4als');
 
         // 4ALS
         document.querySelectorAll('[data-4als-player]').forEach(btn => {
@@ -1737,11 +1922,11 @@
         document.querySelectorAll('[data-faf-starter]').forEach(btn => {
           btn.onclick = () => setFafStarter(btn.dataset.fafStarter);
         });
-        document.querySelectorAll('[data-faf-target]').forEach(btn => {
-          btn.onclick = () => setFafTargetScore(Number(btn.dataset.fafTarget));
-        });
         document.querySelectorAll('[data-faf-mode]').forEach(btn => {
           btn.onclick = () => setFafMode(btn.dataset.fafMode);
+        });
+        document.querySelectorAll('[data-faf-target]').forEach(btn => {
+          btn.onclick = () => setFafTargetScore(Number(btn.dataset.fafTarget));
         });
         const bft = document.getElementById('btn-faf-toggle'); if (bft) bft.onclick = toggleFafCountdown;
         const bfg = document.getElementById('btn-faf-good'); if (bfg) bfg.onclick = () => judgeFaf(true);
@@ -1750,11 +1935,12 @@
         const bfr = document.getElementById('btn-faf-reset'); if (bfr) bfr.onclick = resetScoresFaf;
       }
 
+      // --- VUE JOUEUR (SMARTPHONE) ---
       function renderPlayer(room) {
         const me = (room.players || []).find(p => p.id === state.playerId);
         const target = room.faf?.targetScore || 12;
         const scoreLabel = room.round === '9pg'
-          ? `${me?.score9pg || 0} / 9 pts`
+          ? `${Math.min(9, me?.score9pg || 0)} / 9 pts`
           : room.round === '4als'
             ? `Record : ${me?.best4als || 0}/4`
             : `${me?.scoreFaf || 0} / ${target} pts`;
@@ -1762,11 +1948,14 @@
         return `
           <header class="glass-panel border-b border-cyan-400/20 px-4 py-3 flex items-center justify-between gap-2">
             <div class="min-w-0">
-              <div class="text-xs font-black uppercase tracking-widest text-amber-300">Salle ${escapeHtml(room.code)}</div>
+              <div class="flex items-center gap-2">
+                ${renderOnlineDot(state.connectionStatus === 'connected')}
+                <span class="text-xs font-black uppercase tracking-widest text-amber-300">Salle ${escapeHtml(room.code)}</span>
+              </div>
               <div class="text-lg font-black text-white truncate">${escapeHtml(me?.name || state.playerName)}</div>
             </div>
-            <div class="flex items-center gap-2 shrink-0">
-              <div class="px-3 py-1.5 rounded-xl bg-cyan-500/15 border border-cyan-400/40 text-cyan-200 font-black text-sm">
+            <div class="flex items-center gap-1.5 shrink-0">
+              <div class="px-3 py-1.5 rounded-xl bg-cyan-500/15 border border-cyan-400/40 text-cyan-200 font-black text-xs sm:text-sm">
                 ${scoreLabel}
               </div>
               <button id="btn-player-mute" class="px-2.5 py-1.5 rounded-xl bg-slate-800 text-slate-200 text-xs font-bold">
@@ -1778,10 +1967,10 @@
             </div>
           </header>
 
-          ${state.connectionStatus === 'disconnected' ? `
-            <div class="bg-rose-950/90 border-b border-rose-500/50 px-4 py-3 flex items-center justify-between gap-3">
+          ${state.connectionStatus !== 'connected' ? `
+            <div class="bg-rose-950/90 border-b border-rose-500/40 px-4 py-2.5 flex items-center justify-between gap-3">
               <span class="text-xs font-bold text-rose-200">Connexion perdue avec l'animateur.</span>
-              <button id="btn-player-reconnect" class="px-3 py-1.5 rounded-xl bg-amber-400 text-slate-950 text-xs font-black">
+              <button id="btn-player-reconnect" class="px-3 py-1.5 rounded-lg bg-amber-400 text-slate-950 text-xs font-black">
                 Reconnecter
               </button>
             </div>
@@ -1796,15 +1985,42 @@
       }
 
       function renderPlayer9PG(room) {
+        const me = (room.players || []).find(p => p.id === state.playerId);
         const n = room.ninePG || {};
+        const qualifiedIds = n.qualifiedIds || [];
+        const isQualified = (me?.score9pg || 0) >= 9;
+        const qRank = qualifiedIds.indexOf(state.playerId) + 1;
+        const finished = is9PGRoundFinished(room);
+
+        if (isQualified) {
+          return `
+            <div class="w-full text-center space-y-5">
+              <div class="text-sm font-black uppercase tracking-widest text-emerald-300">9 points gagnants • 9 / 9 pts</div>
+              <div class="pop-in glass-panel rounded-3xl p-8 border-2 border-emerald-400 bg-gradient-to-b from-emerald-950/70 to-amber-950/30 shadow-2xl space-y-3">
+                <div class="text-6xl">🏆</div>
+                <div class="text-3xl sm:text-4xl font-black text-transparent bg-clip-text bg-gradient-to-r from-emerald-300 to-amber-300">
+                  QUALIFIÉ !
+                </div>
+                <p class="text-base font-black text-white">
+                  Qualifié ${qRank > 0 ? `#${qRank} ` : ''}pour le 4 à la suite !
+                </p>
+                <p class="text-xs font-semibold text-emerald-200/80">
+                  ${finished ? "Manche terminée ! L'animateur va lancer le 4 à la suite." : 'En attente de la fin de la manche…'}
+                </p>
+              </div>
+            </div>
+          `;
+        }
+
         const isMine = n.activeBuzzerId === state.playerId;
         const isOther = n.activeBuzzerId && !isMine;
         const isLocked = (n.lockedOutIds || []).includes(state.playerId);
-        const disabled = state.connectionStatus !== 'connected' || Boolean(isMine || isOther || isLocked);
+        const disabled = state.connectionStatus !== 'connected' || finished || Boolean(isMine || isOther || isLocked);
 
         let btnClass = 'from-rose-500 to-red-700 border-rose-300 shadow-[0_14px_0_#7f1d1d]';
         let label = 'BUZZ !';
-        if (isMine) { btnClass = 'from-amber-400 to-yellow-500 border-amber-100 text-slate-950 shadow-[0_8px_0_#b45309]'; label = 'À VOUS !'; }
+        if (finished) { btnClass = 'from-slate-800 to-slate-900 border-slate-600 text-slate-400'; label = 'MANCHE TERMINÉE'; }
+        else if (isMine) { btnClass = 'from-amber-400 to-yellow-500 border-amber-100 text-slate-950 shadow-[0_8px_0_#b45309]'; label = 'À VOUS !'; }
         else if (isOther) { btnClass = 'from-slate-700 to-slate-800 border-slate-600 text-slate-400'; label = 'BLOQUÉ'; }
         else if (isLocked) { btnClass = 'from-slate-800 to-slate-900 border-rose-500/40 text-rose-400'; label = 'ERREUR'; }
 
@@ -1812,7 +2028,7 @@
           <div class="w-full text-center space-y-6">
             <div class="text-sm font-black uppercase tracking-widest text-cyan-300">9 points gagnants • Question à ${n.questionValue || 1} pt(s)</div>
             <button id="btn-buzz-9pg" ${disabled ? 'disabled' : ''}
-              class="buzzer-btn w-64 h-64 mx-auto rounded-full bg-gradient-to-b ${btnClass} border-4 flex items-center justify-center text-4xl font-black tracking-wide">
+              class="buzzer-btn w-64 h-64 mx-auto rounded-full bg-gradient-to-b ${btnClass} border-4 flex items-center justify-center px-4 text-center ${finished ? 'text-2xl' : 'text-4xl'} font-black tracking-wide">
               ${label}
             </button>
           </div>
@@ -1826,7 +2042,7 @@
         return `
           <div class="w-full text-center space-y-6">
             <div class="text-sm font-black uppercase tracking-widest text-cyan-300">4 à la suite</div>
-            <div data-timer-4als class="text-6xl font-black text-amber-300">${Math.ceil((f.remainingMs ?? 40000) / 1000)}s</div>
+            <div data-timer-4als class="text-6xl font-black text-amber-300 tabular-nums">${Math.ceil((f.remainingMs ?? 40000) / 1000)}s</div>
             <div class="flex flex-col-reverse gap-2.5 w-40 mx-auto">
               ${[1, 2, 3, 4].map(step => `
                 <div class="h-12 rounded-2xl flex items-center justify-center font-black text-2xl border-2 ${streak >= step ? 'bg-amber-400 border-amber-200 text-slate-950' : 'bg-slate-900/70 border-slate-700 text-slate-500'}">
@@ -1947,7 +2163,10 @@
         }
       }
 
-      init();
+      window.addEventListener('DOMContentLoaded', init);
+      if (document.readyState === 'interactive' || document.readyState === 'complete') {
+        init();
+      }
     })();
   </script>
 </body>
