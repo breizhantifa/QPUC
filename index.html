@@ -130,6 +130,16 @@
     .badge-party {
       animation: badge-pulse 1.2s ease-in-out infinite;
     }
+    @keyframes fx-banner-pop {
+      0% { transform: translate(-50%, -24px) scale(0.75); opacity: 0; }
+      14% { transform: translate(-50%, 0) scale(1.06); opacity: 1; }
+      24% { transform: translate(-50%, 0) scale(1); opacity: 1; }
+      82% { transform: translate(-50%, 0) scale(1); opacity: 1; }
+      100% { transform: translate(-50%, -18px) scale(0.92); opacity: 0; }
+    }
+    .fx-banner-pop {
+      animation: fx-banner-pop 2.1s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    }
     .no-scrollbar::-webkit-scrollbar { display: none; }
     .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
   </style>
@@ -144,8 +154,14 @@
   <!-- Conteneur Modale (QR Code / Célébrations / Victoire) -->
   <div id="modal-container" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-950/85 backdrop-blur-md p-4 overflow-hidden"></div>
 
-  <!-- Calque FX Célébrations (Confettis, Feux d'artifice, Flashs, Emojis) -->
+  <!-- Calque FX DOM (Flashs & Pluie d'emojis) -->
   <div id="fx-layer" class="fixed inset-0 z-[65] pointer-events-none overflow-hidden"></div>
+
+  <!-- Canvas Feux d'artifice & Confettis 60 FPS (au-dessus des modales, clics traversants) -->
+  <canvas id="fx-canvas" class="fixed inset-0 z-[70] pointer-events-none"></canvas>
+
+  <!-- Bannières flash de célébration rapide (bonnes réponses & séries) -->
+  <div id="fx-banner-layer" class="fixed inset-0 z-[72] pointer-events-none overflow-hidden"></div>
 
   <script>
     (() => {
@@ -198,6 +214,7 @@
         lastWinnerId: null,
         lastFourAlsWinEventId: null,
         lastQualifiedEventId: null,
+        lastFxEventId: null,
         celebrationTimers: [],
         // Réseau PeerJS
         peer: null,
@@ -315,10 +332,34 @@
           playTone(659.25, 0.14, 'triangle', 0.18, 0.09);
           playTone(783.99, 0.26, 'triangle', 0.22, 0.18);
         },
+        streakStep(step = 1) {
+          const base = 440 * Math.pow(1.12246, step * 2);
+          playTone(base, 0.11, 'triangle', 0.2, 0);
+          playTone(base * 1.25, 0.14, 'triangle', 0.22, 0.08);
+          playTone(base * 1.5, 0.22, 'sine', 0.2, 0.16);
+        },
+        rocketLaunch() {
+          const ctx = getAudioCtx();
+          if (state.muted || !ctx) return;
+          try {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(280, ctx.currentTime);
+            osc.frequency.exponentialRampToValueAtTime(920 + Math.random() * 300, ctx.currentTime + 0.28);
+            gain.gain.setValueAtTime(0.001, ctx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.06, ctx.currentTime + 0.06);
+            gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.3);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start();
+            osc.stop(ctx.currentTime + 0.32);
+          } catch (e) {}
+        },
         fireworkPop() {
-          playTone(180 + Math.random() * 140, 0.12, 'sawtooth', 0.09, 0);
-          playTone(950 + Math.random() * 550, 0.14, 'sine', 0.07, 0.05);
-          playTone(1350 + Math.random() * 600, 0.1, 'triangle', 0.06, 0.09);
+          playTone(130 + Math.random() * 90, 0.16, 'sawtooth', 0.12, 0);
+          playTone(880 + Math.random() * 620, 0.16, 'sine', 0.08, 0.04);
+          playTone(1420 + Math.random() * 680, 0.12, 'triangle', 0.07, 0.08);
         },
         qualified() {
           // Fanfare TV de qualification
@@ -378,8 +419,237 @@
       };
 
       // =========================================================================
-      // MOTEUR DE CÉLÉBRATIONS OVER-THE-TOP (CONFETTIS, CANONS, FEUX D'ARTIFICE)
+      // MOTEUR DE FEUX D'ARTIFICE & CONFETTIS 60 FPS (CANVAS + EFFETS PLATEAU TV)
       // =========================================================================
+      const fxEngine = {
+        canvas: null,
+        ctx: null,
+        width: 0,
+        height: 0,
+        rafId: null,
+        rockets: [],
+        sparks: [],
+        confetti: []
+      };
+
+      const FX_PALETTES = [
+        ['#fde047', '#fbbf24', '#ffffff', '#f59e0b'],
+        ['#38bdf8', '#22d3ee', '#ffffff', '#818cf8'],
+        ['#34d399', '#6ee7b7', '#fde047', '#ffffff'],
+        ['#f472b6', '#fb7185', '#fde047', '#ffffff'],
+        ['#c084fc', '#f472b6', '#38bdf8', '#ffffff']
+      ];
+
+      function initFxCanvas() {
+        fxEngine.canvas = document.getElementById('fx-canvas');
+        if (!fxEngine.canvas) return;
+        fxEngine.ctx = fxEngine.canvas.getContext('2d');
+        resizeFxCanvas();
+        window.addEventListener('resize', resizeFxCanvas);
+      }
+
+      function resizeFxCanvas() {
+        if (!fxEngine.canvas || !fxEngine.ctx) return;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        fxEngine.width = window.innerWidth;
+        fxEngine.height = window.innerHeight;
+        fxEngine.canvas.width = Math.floor(fxEngine.width * dpr);
+        fxEngine.canvas.height = Math.floor(fxEngine.height * dpr);
+        fxEngine.canvas.style.width = `${fxEngine.width}px`;
+        fxEngine.canvas.style.height = `${fxEngine.height}px`;
+        fxEngine.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+
+      function ensureFxLoop() {
+        if (!fxEngine.ctx) initFxCanvas();
+        if (!fxEngine.ctx || fxEngine.rafId) return;
+        fxEngine.rafId = requestAnimationFrame(stepFxLoop);
+      }
+
+      function stepFxLoop() {
+        const ctx = fxEngine.ctx;
+        if (!ctx) {
+          fxEngine.rafId = null;
+          return;
+        }
+        ctx.clearRect(0, 0, fxEngine.width, fxEngine.height);
+
+        // 1) Fusées montantes
+        for (let i = fxEngine.rockets.length - 1; i >= 0; i--) {
+          const r = fxEngine.rockets[i];
+          r.trail.push({ x: r.x, y: r.y });
+          if (r.trail.length > 9) r.trail.shift();
+
+          r.x += r.vx;
+          r.y += r.vy;
+          r.vy += 0.14;
+
+          // Traînée lumineuse
+          for (let t = 0; t < r.trail.length; t++) {
+            const pt = r.trail[t];
+            const ratio = (t + 1) / r.trail.length;
+            ctx.beginPath();
+            ctx.arc(pt.x, pt.y, 2.2 * ratio, 0, Math.PI * 2);
+            ctx.fillStyle = r.color;
+            ctx.globalAlpha = ratio * 0.85;
+            ctx.fill();
+          }
+          ctx.globalAlpha = 1;
+
+          if (r.y <= r.targetY || r.vy >= -1.2) {
+            explodeFireworkAt(r.x, r.y, r.palette, r.count, r.withSound);
+            fxEngine.rockets.splice(i, 1);
+          }
+        }
+
+        // 2) Étincelles d'explosion
+        for (let i = fxEngine.sparks.length - 1; i >= 0; i--) {
+          const s = fxEngine.sparks[i];
+          s.px = s.x;
+          s.py = s.y;
+          s.vx *= s.drag;
+          s.vy = s.vy * s.drag + s.gravity;
+          s.x += s.vx;
+          s.y += s.vy;
+          s.life -= s.decay;
+
+          if (s.life <= 0) {
+            fxEngine.sparks.splice(i, 1);
+            continue;
+          }
+
+          const twinkle = s.twinkle ? (0.55 + Math.random() * 0.45) : 1;
+          ctx.globalAlpha = Math.max(0, s.life * twinkle);
+          ctx.strokeStyle = s.color;
+          ctx.lineWidth = s.size;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(s.px, s.py);
+          ctx.lineTo(s.x, s.y);
+          ctx.stroke();
+
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.arc(s.x, s.y, s.size * 0.45, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // 3) Confettis Canvas
+        for (let i = fxEngine.confetti.length - 1; i >= 0; i--) {
+          const c = fxEngine.confetti[i];
+          c.vx *= 0.992;
+          c.vy += c.gravity;
+          c.x += c.vx + Math.sin(c.tilt) * 0.7;
+          c.y += c.vy;
+          c.tilt += c.tiltSpeed;
+          c.rot += c.rotSpeed;
+          c.life -= c.decay;
+
+          if (c.life <= 0 || c.y > fxEngine.height + 40) {
+            fxEngine.confetti.splice(i, 1);
+            continue;
+          }
+
+          ctx.save();
+          ctx.globalAlpha = Math.min(1, c.life * 1.4);
+          ctx.translate(c.x, c.y);
+          ctx.rotate(c.rot);
+          ctx.scale(1, Math.cos(c.tilt));
+          ctx.fillStyle = c.color;
+          ctx.fillRect(-c.w / 2, -c.h / 2, c.w, c.h);
+          ctx.restore();
+        }
+
+        ctx.globalAlpha = 1;
+
+        if (fxEngine.rockets.length || fxEngine.sparks.length || fxEngine.confetti.length) {
+          fxEngine.rafId = requestAnimationFrame(stepFxLoop);
+        } else {
+          fxEngine.rafId = null;
+        }
+      }
+
+      function explodeFireworkAt(x, y, palette = null, count = 64, withSound = true) {
+        if (!fxEngine.ctx) initFxCanvas();
+        const pal = palette || FX_PALETTES[Math.floor(Math.random() * FX_PALETTES.length)];
+        if (withSound) sfx.fireworkPop();
+
+        // Anneau principal massif
+        for (let i = 0; i < count; i++) {
+          const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.14;
+          const speed = 2.4 + Math.random() * 7.8;
+          fxEngine.sparks.push({
+            x, y, px: x, py: y,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed,
+            drag: 0.955 + Math.random() * 0.02,
+            gravity: 0.08 + Math.random() * 0.05,
+            color: pal[i % pal.length],
+            size: 2.2 + Math.random() * 2.8,
+            life: 0.85 + Math.random() * 0.35,
+            decay: 0.013 + Math.random() * 0.012,
+            twinkle: Math.random() > 0.35
+          });
+        }
+        // Cœur intérieur brillant
+        const inner = Math.floor(count * 0.35);
+        for (let i = 0; i < inner; i++) {
+          const angle = Math.random() * Math.PI * 2;
+          const speed = 0.8 + Math.random() * 3.2;
+          fxEngine.sparks.push({
+            x, y, px: x, py: y,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed,
+            drag: 0.94,
+            gravity: 0.05,
+            color: '#ffffff',
+            size: 2.6,
+            life: 0.75,
+            decay: 0.022,
+            twinkle: true
+          });
+        }
+        ensureFxLoop();
+      }
+
+      function launchRocket(targetXVw = null, targetYVh = null, palette = null, count = 68, withSound = true) {
+        if (!fxEngine.ctx) initFxCanvas();
+        const w = fxEngine.width || window.innerWidth;
+        const h = fxEngine.height || window.innerHeight;
+        const tx = ((targetXVw ?? (12 + Math.random() * 76)) / 100) * w;
+        const ty = ((targetYVh ?? (12 + Math.random() * 38)) / 100) * h;
+        const startX = tx + (Math.random() - 0.5) * (w * 0.16);
+        const startY = h + 10;
+        const pal = palette || FX_PALETTES[Math.floor(Math.random() * FX_PALETTES.length)];
+        const distY = Math.max(120, startY - ty);
+        const vy = -Math.sqrt(2 * 0.14 * distY) - 2.2;
+        const frames = Math.max(18, Math.abs(vy) / 0.14 * 0.65);
+        const vx = (tx - startX) / frames;
+
+        if (withSound) sfx.rocketLaunch();
+        fxEngine.rockets.push({
+          x: startX,
+          y: startY,
+          vx,
+          vy,
+          targetY: ty,
+          color: pal[0],
+          palette: pal,
+          count,
+          withSound,
+          trail: []
+        });
+        ensureFxLoop();
+      }
+
+      function launchFireworkBurst(xVw = null, yVh = null, withSound = true, palette = null, count = 66) {
+        const w = fxEngine.width || window.innerWidth;
+        const h = fxEngine.height || window.innerHeight;
+        const x = ((xVw ?? (14 + Math.random() * 72)) / 100) * w;
+        const y = ((yVh ?? (12 + Math.random() * 44)) / 100) * h;
+        explodeFireworkAt(x, y, palette, count, withSound);
+      }
+
       function clearCelebrationTimers() {
         state.celebrationTimers.forEach(id => clearTimeout(id));
         state.celebrationTimers = [];
@@ -408,133 +678,66 @@
         setTimeout(() => appEl.classList.remove('celebration-shake'), 600);
       }
 
-      // Pluie de confettis classique depuis le haut
-      function launchConfetti(count = 80) {
-        const layer = document.getElementById('fx-layer') || document.body;
+      // Pluie de confettis Canvas depuis le haut
+      function launchConfetti(count = 90) {
+        if (!fxEngine.ctx) initFxCanvas();
+        const w = fxEngine.width || window.innerWidth;
         const colors = ['#fbbf24', '#38bdf8', '#34d399', '#f472b6', '#a78bfa', '#fb7185', '#facc15', '#ffffff'];
         for (let i = 0; i < count; i++) {
-          const piece = document.createElement('div');
-          piece.className = 'confetti-piece';
-          const size = 8 + Math.random() * 9;
-          const duration = 2.0 + Math.random() * 1.9;
-          const delay = Math.random() * 0.65;
-          piece.style.left = `${Math.random() * 100}vw`;
-          piece.style.width = `${size}px`;
-          piece.style.height = `${size * (0.45 + Math.random() * 0.8)}px`;
-          piece.style.backgroundColor = colors[i % colors.length];
-          piece.style.animationDuration = `${duration}s`;
-          piece.style.animationDelay = `${delay}s`;
-          layer.appendChild(piece);
-          setTimeout(() => piece.remove(), (duration + delay) * 1000 + 180);
+          fxEngine.confetti.push({
+            x: Math.random() * w,
+            y: -15 - Math.random() * 140,
+            vx: (Math.random() - 0.5) * 3.2,
+            vy: 2.2 + Math.random() * 4.2,
+            gravity: 0.065 + Math.random() * 0.04,
+            w: 8 + Math.random() * 9,
+            h: 5 + Math.random() * 7,
+            color: colors[i % colors.length],
+            rot: Math.random() * Math.PI * 2,
+            rotSpeed: (Math.random() - 0.5) * 0.24,
+            tilt: Math.random() * Math.PI,
+            tiltSpeed: 0.08 + Math.random() * 0.14,
+            life: 1.0,
+            decay: 0.0045 + Math.random() * 0.004
+          });
         }
+        ensureFxLoop();
       }
 
-      // Canons à confettis depuis les coins inférieurs gauche & droit
-      function launchConfettiCannons(perSide = 36) {
-        const layer = document.getElementById('fx-layer') || document.body;
+      // Canons à confettis Canvas depuis les coins bas gauche & droit
+      function launchConfettiCannons(perSide = 45) {
+        if (!fxEngine.ctx) initFxCanvas();
+        const w = fxEngine.width || window.innerWidth;
+        const h = fxEngine.height || window.innerHeight;
         const colors = ['#fbbf24', '#38bdf8', '#34d399', '#f472b6', '#fde047', '#fb7185', '#ffffff'];
         ['left', 'right'].forEach(side => {
           for (let i = 0; i < perSide; i++) {
-            const el = document.createElement('div');
-            const size = 7 + Math.random() * 9;
-            el.style.position = 'fixed';
-            el.style.bottom = '-12px';
-            el.style.left = side === 'left' ? '2vw' : '98vw';
-            el.style.width = `${size}px`;
-            el.style.height = `${size * (0.5 + Math.random() * 0.7)}px`;
-            el.style.backgroundColor = colors[Math.floor(Math.random() * colors.length)];
-            el.style.borderRadius = Math.random() > 0.5 ? '999px' : '2px';
-            el.style.pointerEvents = 'none';
-            layer.appendChild(el);
-
             const dir = side === 'left' ? 1 : -1;
-            const peakX = dir * (18 + Math.random() * 58);
-            const peakY = -(48 + Math.random() * 44);
-            const endX = peakX + dir * (10 + Math.random() * 20);
-            const rot = (Math.random() > 0.5 ? 1 : -1) * (360 + Math.random() * 720);
-            const dur = 1600 + Math.random() * 1100;
-
-            if (el.animate) {
-              el.animate([
-                { transform: 'translate3d(0, 0, 0) rotate(0deg) scale(1)', opacity: 1 },
-                { transform: `translate3d(${peakX}vw, ${peakY}vh, 0) rotate(${rot * 0.55}deg) scale(1.1)`, opacity: 1, offset: 0.45 },
-                { transform: `translate3d(${endX}vw, 14vh, 0) rotate(${rot}deg) scale(0.8)`, opacity: 0 }
-              ], { duration: dur, easing: 'cubic-bezier(0.18, 0.72, 0.28, 1)', fill: 'forwards' });
-            }
-            setTimeout(() => el.remove(), dur + 100);
+            const angle = (side === 'left' ? -Math.PI * 0.34 : -Math.PI * 0.66) + (Math.random() - 0.5) * 0.55;
+            const speed = 10 + Math.random() * 14;
+            fxEngine.confetti.push({
+              x: side === 'left' ? 16 : w - 16,
+              y: h - 10,
+              vx: Math.cos(angle) * speed + dir * (Math.random() * 2),
+              vy: Math.sin(angle) * speed,
+              gravity: 0.26 + Math.random() * 0.08,
+              w: 8 + Math.random() * 9,
+              h: 5 + Math.random() * 7,
+              color: colors[Math.floor(Math.random() * colors.length)],
+              rot: Math.random() * Math.PI * 2,
+              rotSpeed: (Math.random() - 0.5) * 0.32,
+              tilt: Math.random() * Math.PI,
+              tiltSpeed: 0.1 + Math.random() * 0.18,
+              life: 1.0,
+              decay: 0.0055 + Math.random() * 0.004
+            });
           }
         });
-      }
-
-      // Explosion de feu d'artifice à une position aléatoire
-      function launchFireworkBurst(xVw = null, yVh = null, withSound = true) {
-        const layer = document.getElementById('fx-layer') || document.body;
-        const cx = xVw ?? (14 + Math.random() * 72);
-        const cy = yVh ?? (12 + Math.random() * 46);
-        const palettes = [
-          ['#fde047', '#fbbf24', '#ffffff', '#f59e0b'],
-          ['#38bdf8', '#22d3ee', '#ffffff', '#818cf8'],
-          ['#34d399', '#6ee7b7', '#fde047', '#ffffff'],
-          ['#f472b6', '#fb7185', '#fde047', '#ffffff']
-        ];
-        const palette = palettes[Math.floor(Math.random() * palettes.length)];
-        const sparks = 24;
-
-        if (withSound) sfx.fireworkPop();
-
-        // Halo lumineux central
-        const core = document.createElement('div');
-        core.style.position = 'fixed';
-        core.style.left = `${cx}vw`;
-        core.style.top = `${cy}vh`;
-        core.style.width = '18px';
-        core.style.height = '18px';
-        core.style.borderRadius = '999px';
-        core.style.background = palette[0];
-        core.style.boxShadow = `0 0 36px 14px ${palette[0]}`;
-        core.style.transform = 'translate(-50%, -50%)';
-        layer.appendChild(core);
-        if (core.animate) {
-          core.animate([
-            { transform: 'translate(-50%, -50%) scale(0.3)', opacity: 1 },
-            { transform: 'translate(-50%, -50%) scale(2.8)', opacity: 0 }
-          ], { duration: 480, easing: 'ease-out', fill: 'forwards' });
-        }
-        setTimeout(() => core.remove(), 520);
-
-        for (let i = 0; i < sparks; i++) {
-          const spark = document.createElement('div');
-          const angle = (Math.PI * 2 * i) / sparks + (Math.random() - 0.5) * 0.22;
-          const dist = 70 + Math.random() * 115;
-          const dx = Math.cos(angle) * dist;
-          const dy = Math.sin(angle) * dist;
-          const color = palette[i % palette.length];
-          const size = 5 + Math.random() * 5;
-
-          spark.style.position = 'fixed';
-          spark.style.left = `${cx}vw`;
-          spark.style.top = `${cy}vh`;
-          spark.style.width = `${size}px`;
-          spark.style.height = `${size}px`;
-          spark.style.borderRadius = '999px';
-          spark.style.backgroundColor = color;
-          spark.style.boxShadow = `0 0 10px ${color}`;
-          layer.appendChild(spark);
-
-          const dur = 750 + Math.random() * 450;
-          if (spark.animate) {
-            spark.animate([
-              { transform: 'translate(-50%, -50%) scale(1.2)', opacity: 1 },
-              { transform: `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px)) scale(0.9)`, opacity: 0.95, offset: 0.65 },
-              { transform: `translate(calc(-50% + ${dx * 1.1}px), calc(-50% + ${dy * 1.1 + 38}px)) scale(0.1)`, opacity: 0 }
-            ], { duration: dur, easing: 'cubic-bezier(0.15, 0.85, 0.3, 1)', fill: 'forwards' });
-          }
-          setTimeout(() => spark.remove(), dur + 60);
-        }
+        ensureFxLoop();
       }
 
       // Salve d'emojis festifs qui jaillissent partout
-      function launchEmojiBurst(emojis = ['🎉', '🏆', '✨', '🔥', '👑', '🎊'], count = 22) {
+      function launchEmojiBurst(emojis = ['🎉', '🏆', '✨', '🔥', '👑', '🎊'], count = 24) {
         const layer = document.getElementById('fx-layer') || document.body;
         for (let i = 0; i < count; i++) {
           const el = document.createElement('div');
@@ -561,56 +764,154 @@
         }
       }
 
-      // Orchestrateur de méga-célébrations ("en faire en trop" !)
-      function triggerMegaCelebration(type = '4als') {
-        clearCelebrationTimers();
-        triggerScreenShake();
+      // Bannière flash non-bloquante (pour chaque bonne réponse / palier 1-2-3)
+      function showFxBanner(title, subtitle = '', theme = 'gold') {
+        const layer = document.getElementById('fx-banner-layer');
+        if (!layer) return;
+        const themes = {
+          gold: 'from-amber-400 via-yellow-300 to-orange-400 text-slate-950 border-white/80 shadow-[0_0_45px_rgba(251,191,36,0.75)]',
+          emerald: 'from-emerald-400 via-teal-300 to-cyan-300 text-slate-950 border-white/80 shadow-[0_0_45px_rgba(52,211,153,0.75)]',
+          cyan: 'from-cyan-400 via-sky-300 to-blue-400 text-slate-950 border-white/80 shadow-[0_0_45px_rgba(56,189,248,0.75)]'
+        };
+        const banner = document.createElement('div');
+        banner.className = `fx-banner-pop fixed top-20 left-1/2 px-6 py-3 rounded-3xl border-2 bg-gradient-to-r text-center whitespace-nowrap ${themes[theme] || themes.gold}`;
+        banner.innerHTML = `
+          <div class="text-xl sm:text-3xl font-black tracking-tight">${escapeHtml(title)}</div>
+          ${subtitle ? `<div class="text-xs sm:text-sm font-black uppercase tracking-wider opacity-90">${escapeHtml(subtitle)}</div>` : ''}
+        `;
+        layer.innerHTML = '';
+        layer.appendChild(banner);
+        setTimeout(() => banner.remove(), 2200);
+      }
 
-        if (type === '9pg-qualified') {
-          flashScreen('rgba(52, 211, 153, 0.55)');
-          launchConfetti(85);
-          launchConfettiCannons(28);
-          launchEmojiBurst(['🎟️', '🎉', '⭐', '🏆', '✨', '💚'], 18);
-          scheduleFx(() => launchFireworkBurst(22, 26, true), 180);
-          scheduleFx(() => launchFireworkBurst(78, 24, true), 460);
-          scheduleFx(() => launchFireworkBurst(50, 18, true), 780);
-          scheduleFx(() => launchConfetti(55), 900);
-        } else if (type === '4als') {
-          flashScreen('rgba(251, 191, 36, 0.65)');
-          launchConfetti(110);
-          launchConfettiCannons(42);
-          launchEmojiBurst(['🔥', '🏆', '🎉', '⚡', '👑', '🎊', '✨'], 26);
-          scheduleFx(() => launchFireworkBurst(20, 25, true), 150);
-          scheduleFx(() => launchFireworkBurst(80, 22, true), 400);
-          scheduleFx(() => launchFireworkBurst(50, 16, true), 700);
+      // Orchestrateur de célébrations pour CHAQUE mode et CHAQUE étape
+      function triggerMegaCelebration(type = '4als-win', meta = {}) {
+        // Pour les mini-célébrations de points/paliers, on n'efface pas les timers d'un show déjà en cours
+        const isMajor = ['9pg-qualified', '9pg-round-end', '4als-win', '4als-finalists', 'faf-victory', 'manual-party'].includes(type);
+        if (isMajor) {
+          clearCelebrationTimers();
+          triggerScreenShake();
+        }
+
+        if (type === 'point-9pg') {
+          const pts = meta.pts || 1;
+          launchConfetti(28 + pts * 16);
+          if (pts >= 2) launchConfettiCannons(16 + pts * 6);
+          for (let i = 0; i < pts; i++) {
+            scheduleFx(() => launchRocket(20 + Math.random() * 60, 16 + Math.random() * 28, FX_PALETTES[i % FX_PALETTES.length], 52, true), i * 160);
+          }
+          showFxBanner(`+${pts} PT${pts > 1 ? 'S' : ''} ${meta.playerName || ''} !`, `9 points gagnants • ${meta.score || 0}/9`, 'gold');
+          return;
+        }
+
+        if (type === '4als-step') {
+          const step = meta.streak || 1;
+          launchConfetti(24 + step * 22);
+          if (step >= 2) launchConfettiCannons(18 + step * 8);
+          const rockets = step === 1 ? 1 : step === 2 ? 2 : 4;
+          for (let i = 0; i < rockets; i++) {
+            scheduleFx(() => launchRocket(18 + Math.random() * 64, 15 + Math.random() * 30, FX_PALETTES[(step + i) % FX_PALETTES.length], 54 + step * 8, true), i * 130);
+          }
+          if (step === 3) {
+            flashScreen('rgba(251, 191, 36, 0.32)');
+            launchEmojiBurst(['🔥', '⚡', '✨'], 12);
+          }
+          showFxBanner(`🔥 ${step} À LA SUITE !`, `${meta.playerName || ''} — Encore ${4 - step} !`, step === 3 ? 'gold' : 'cyan');
+          return;
+        }
+
+        if (type === 'point-faf') {
+          const pts = meta.pts || 1;
+          launchConfetti(30 + pts * 18);
+          launchConfettiCannons(14 + pts * 8);
+          const rockets = Math.max(2, pts + 1);
+          for (let i = 0; i < rockets; i++) {
+            scheduleFx(() => launchRocket(16 + Math.random() * 68, 14 + Math.random() * 32, FX_PALETTES[i % FX_PALETTES.length], 58 + pts * 6, true), i * 140);
+          }
+          if (pts >= 3) flashScreen('rgba(251, 191, 36, 0.38)');
+          showFxBanner(`⚡ +${pts} PT${pts > 1 ? 'S' : ''} ${meta.playerName || ''} !`, `Score : ${meta.score || 0} / ${meta.targetScore || 12}`, pts >= 3 ? 'gold' : 'cyan');
+          return;
+        }
+
+        if (type === '9pg-qualified' || type === '9pg-round-end') {
+          const isEnd = type === '9pg-round-end';
+          flashScreen('rgba(52, 211, 153, 0.62)');
+          launchConfetti(isEnd ? 150 : 110);
+          launchConfettiCannons(isEnd ? 52 : 38);
+          launchEmojiBurst(['🎟️', '🎉', '⭐', '🏆', '✨', '💚', '🎆'], isEnd ? 30 : 22);
+          const totalRockets = isEnd ? 13 : 9;
+          for (let i = 0; i < totalRockets; i++) {
+            scheduleFx(() => {
+              launchRocket(12 + Math.random() * 76, 12 + Math.random() * 36, FX_PALETTES[i % FX_PALETTES.length], 76, true);
+            }, i * 240);
+          }
+          scheduleFx(() => {
+            flashScreen('rgba(251, 191, 36, 0.4)');
+            launchConfettiCannons(36);
+          }, 950);
+          scheduleFx(() => launchConfetti(80), 1700);
+          return;
+        }
+
+        if (type === '4als-win' || type === '4als-finalists') {
+          flashScreen('rgba(251, 191, 36, 0.72)');
+          launchConfetti(150);
+          launchConfettiCannons(55);
+          launchEmojiBurst(
+            type === '4als-finalists'
+              ? ['⚔️', '🏆', '🔥', '👑', '🎉', '🎆', '✨']
+              : ['🔥', '🏆', '🎉', '⚡', '👑', '🎊', '🎆', '✨'],
+            32
+          );
+          for (let i = 0; i < 14; i++) {
+            scheduleFx(() => {
+              launchRocket(10 + Math.random() * 80, 10 + Math.random() * 38, FX_PALETTES[i % FX_PALETTES.length], 82, true);
+            }, i * 220);
+          }
+          scheduleFx(() => {
+            flashScreen('rgba(56, 189, 248, 0.42)');
+            launchConfettiCannons(44);
+          }, 980);
+          scheduleFx(() => {
+            launchConfetti(90);
+            launchEmojiBurst(['🏆', '🔥', '🎉', '✨'], 18);
+          }, 1900);
+          return;
+        }
+
+        if (type === 'faf-victory') {
+          flashScreen('rgba(251, 191, 36, 0.82)');
+          launchConfetti(180);
+          launchConfettiCannons(65);
+          launchEmojiBurst(['🏆', '👑', '🎉', '🔥', '⭐', '🎊', '🥂', '🎆', '✨'], 38);
+          for (let i = 0; i < 20; i++) {
+            scheduleFx(() => {
+              launchRocket(8 + Math.random() * 84, 10 + Math.random() * 40, FX_PALETTES[i % FX_PALETTES.length], 88, true);
+            }, i * 210);
+          }
+          scheduleFx(() => {
+            flashScreen('rgba(251, 191, 36, 0.5)');
+            launchConfettiCannons(55);
+          }, 1100);
           scheduleFx(() => {
             flashScreen('rgba(56, 189, 248, 0.4)');
-            launchConfettiCannons(32);
-            launchFireworkBurst(32, 30, true);
-          }, 1100);
-          scheduleFx(() => launchFireworkBurst(68, 28, true), 1450);
-          scheduleFx(() => launchConfetti(70), 1650);
-        } else if (type === 'victory') {
-          flashScreen('rgba(251, 191, 36, 0.78)');
-          launchConfetti(150);
-          launchConfettiCannons(52);
-          launchEmojiBurst(['🏆', '👑', '🎉', '🔥', '⭐', '🎊', '🥂', '✨'], 34);
-          scheduleFx(() => launchFireworkBurst(18, 24, true), 140);
-          scheduleFx(() => launchFireworkBurst(82, 24, true), 360);
-          scheduleFx(() => launchFireworkBurst(50, 15, true), 620);
-          scheduleFx(() => {
-            flashScreen('rgba(251, 191, 36, 0.48)');
-            launchConfettiCannons(42);
-            launchFireworkBurst(28, 34, true);
-          }, 1050);
-          scheduleFx(() => launchFireworkBurst(72, 32, true), 1350);
-          scheduleFx(() => {
-            launchConfetti(100);
-            launchEmojiBurst(['👑', '🏆', '🎆', '🎉'], 20);
-            launchFireworkBurst(50, 22, true);
-          }, 1850);
-          scheduleFx(() => launchFireworkBurst(22, 18, true), 2350);
-          scheduleFx(() => launchFireworkBurst(78, 18, true), 2650);
+            launchConfetti(120);
+            launchConfettiCannons(45);
+            launchEmojiBurst(['👑', '🏆', '🎆', '🥂', '🎉'], 24);
+          }, 2300);
+          return;
+        }
+
+        if (type === 'manual-party') {
+          flashScreen('rgba(251, 191, 36, 0.48)');
+          launchConfetti(110);
+          launchConfettiCannons(45);
+          launchEmojiBurst(['🎆', '🎉', '✨', '🔥', '🎊'], 22);
+          for (let i = 0; i < 8; i++) {
+            scheduleFx(() => {
+              launchRocket(12 + Math.random() * 76, 12 + Math.random() * 36, FX_PALETTES[i % FX_PALETTES.length], 76, true);
+            }, i * 210);
+          }
         }
       }
 
@@ -712,7 +1013,7 @@
           <div class="relative z-10 pop-in winner-glow glass-panel rounded-3xl p-7 sm:p-9 w-full max-w-md border-2 border-emerald-400 bg-gradient-to-b from-emerald-950/90 via-slate-950/90 to-amber-950/75 text-center shadow-[0_0_80px_rgba(52,211,153,0.45)]">
             <div class="trophy-party text-6xl sm:text-7xl mb-2">🎟️🏆✨</div>
             <div class="badge-party inline-block px-4 py-1 rounded-full bg-emerald-400/25 border border-emerald-300/70 text-emerald-200 text-xs font-black uppercase tracking-widest mb-3">
-              9 Points Gagnants • Ticket Validé !
+              ${eventInfo.roundFinished ? 'Manche 9PG Terminée • Bouquet Final !' : '9 Points Gagnants • Ticket Validé !'}
             </div>
             <div class="text-4xl sm:text-5xl font-black text-transparent bg-clip-text bg-gradient-to-r from-emerald-300 via-yellow-200 to-amber-300 mb-2">
               QUALIFIÉ #${eventInfo.rank || 1} !
@@ -745,8 +1046,13 @@
         modal.classList.remove('hidden');
         modal.classList.add('flex');
         document.getElementById('qual-party-more').onclick = () => {
-          sfx.qualified();
-          triggerMegaCelebration('9pg-qualified');
+          if (state.view === 'host') {
+            triggerRoomFx('manual-party');
+            broadcastState();
+          } else {
+            sfx.qualified();
+            triggerMegaCelebration('9pg-qualified');
+          }
         };
         const go4 = document.getElementById('qual-go-4als');
         if (go4) {
@@ -756,6 +1062,64 @@
           };
         }
         document.getElementById('qual-close-btn').onclick = closeModal;
+      }
+
+      function open4AlsFinalistsModal(finalists = []) {
+        const modal = document.getElementById('modal-container');
+        if (!modal) return;
+        modal.dataset.modalType = '4als-finalists';
+        modal.innerHTML = `
+          <div class="sunburst-rays"></div>
+          <div class="relative z-10 pop-in winner-glow glass-panel rounded-3xl p-7 sm:p-9 w-full max-w-md border-2 border-cyan-300 bg-gradient-to-b from-cyan-950/90 via-slate-950/92 to-amber-950/75 text-center shadow-[0_0_95px_rgba(56,189,248,0.55)]">
+            <div class="trophy-party text-6xl sm:text-7xl mb-2">⚔️🏆🎆</div>
+            <div class="badge-party inline-block px-4 py-1 rounded-full bg-cyan-400/25 border border-cyan-300 text-cyan-200 text-xs font-black uppercase tracking-widest mb-3">
+              Fin du 4 à la suite • Place à la Finale !
+            </div>
+            <div class="text-3xl sm:text-4xl font-black text-transparent bg-clip-text bg-gradient-to-r from-cyan-300 via-amber-200 to-yellow-400 mb-4">
+              LES 2 FINALISTES !
+            </div>
+            <div class="space-y-2.5 mb-6">
+              ${finalists.map(f => `
+                <div class="px-4 py-3 rounded-2xl bg-amber-400/15 border border-amber-300/60 flex items-center justify-between">
+                  <span class="text-xl font-black text-white">★ ${escapeHtml(f.name)}</span>
+                  <span class="text-xs font-black px-2.5 py-1 rounded-full bg-amber-400 text-slate-950">Record ${f.best4als || 0}/4</span>
+                </div>
+              `).join('')}
+            </div>
+            <div class="flex flex-col gap-2.5">
+              <button id="fin-party-more" class="w-full py-3 rounded-2xl bg-gradient-to-r from-amber-400 via-yellow-300 to-cyan-300 hover:brightness-110 text-slate-950 font-black text-sm shadow-lg transition">
+                🎆 ENCORE DES FEUX D'ARTIFICE !
+              </button>
+              ${state.view === 'host' ? `
+                <button id="fin-go-faf" class="w-full py-3.5 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-base transition">
+                  Lancer le Face-à-Face →
+                </button>
+              ` : ''}
+              <button id="fin-close-btn" class="w-full py-3 rounded-2xl bg-slate-800/90 hover:bg-slate-700 text-white font-bold transition">
+                Fermer
+              </button>
+            </div>
+          </div>
+        `;
+        modal.classList.remove('hidden');
+        modal.classList.add('flex');
+        document.getElementById('fin-party-more').onclick = () => {
+          if (state.view === 'host') {
+            triggerRoomFx('manual-party');
+            broadcastState();
+          } else {
+            sfx.fourInARow();
+            triggerMegaCelebration('4als-finalists');
+          }
+        };
+        const goFaf = document.getElementById('fin-go-faf');
+        if (goFaf) {
+          goFaf.onclick = () => {
+            closeModal();
+            switchRound('faf');
+          };
+        }
+        document.getElementById('fin-close-btn').onclick = closeModal;
       }
 
       function openVictoryModal(winnerName, score, targetScore = 12) {
@@ -791,8 +1155,13 @@
         modal.classList.remove('hidden');
         modal.classList.add('flex');
         document.getElementById('victory-party-more').onclick = () => {
-          sfx.victory();
-          triggerMegaCelebration('victory');
+          if (state.view === 'host') {
+            triggerRoomFx('manual-party');
+            broadcastState();
+          } else {
+            sfx.victory();
+            triggerMegaCelebration('faf-victory');
+          }
         };
         document.getElementById('victory-close-btn').onclick = closeModal;
       }
@@ -834,8 +1203,13 @@
         modal.classList.remove('hidden');
         modal.classList.add('flex');
         document.getElementById('4als-party-more').onclick = () => {
-          sfx.fourInARow();
-          triggerMegaCelebration('4als');
+          if (state.view === 'host') {
+            triggerRoomFx('manual-party');
+            broadcastState();
+          } else {
+            sfx.fourInARow();
+            triggerMegaCelebration('4als-win');
+          }
         };
         document.getElementById('4als-win-close-btn').onclick = closeModal;
       }
@@ -862,6 +1236,7 @@
           code,
           createdAt: Date.now(),
           round: '9pg', // '9pg' | '4als' | 'faf'
+          fxEvent: null, // Événement de célébration synchronisé sur tous les écrans
           players: [],  // [{ id, name, score9pg, best4als, scoreFaf, online, joinedAt }]
           ninePG: {
             questionValue: 1,
@@ -901,23 +1276,14 @@
         };
       }
 
-      function destroyPeer() {
-        if (state.connectTimeoutId) {
-          clearTimeout(state.connectTimeoutId);
-          state.connectTimeoutId = null;
-        }
-        state.hostConnections.forEach(conn => {
-          try { conn.close(); } catch (e) {}
-        });
-        state.hostConnections.clear();
-        if (state.playerConn) {
-          try { state.playerConn.close(); } catch (e) {}
-          state.playerConn = null;
-        }
-        if (state.peer) {
-          try { state.peer.destroy(); } catch (e) {}
-          state.peer = null;
-        }
+      function triggerRoomFx(type, meta = {}) {
+        if (!state.room) return;
+        state.room.fxEvent = {
+          id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          ts: Date.now(),
+          type,
+          ...meta
+        };
       }
 
       function broadcastState() {
@@ -965,55 +1331,63 @@
             vibrate(45);
           }
         }
-        // Victoire en Face-à-Face
-        if (room.round === 'faf' && room.faf?.winnerId && room.faf.winnerId !== state.lastWinnerId) {
-          state.lastWinnerId = room.faf.winnerId;
-          const winner = (room.players || []).find(p => p.id === room.faf.winnerId);
-          if (winner) {
-            sfx.victory();
-            triggerMegaCelebration('victory');
-            if (state.view === 'player') {
-              vibrate([120, 60, 120, 60, 260]);
+
+        // Orchestration centralisée de TOUTES les célébrations (Animateur + Smartphones)
+        const fx = room.fxEvent;
+        if (fx && fx.id && fx.id !== state.lastFxEventId) {
+          state.lastFxEventId = fx.id;
+          const ageMs = Math.abs(getSyncedNow() - (fx.ts || getSyncedNow()));
+          if (ageMs < 7000) {
+            if (fx.type === 'point-9pg') {
+              sfx.correct();
+              triggerMegaCelebration('point-9pg', fx);
+              if (state.view === 'player' && fx.playerId === state.playerId) vibrate([50, 30, 50]);
+            } else if (fx.type === '9pg-qualified' || fx.type === '9pg-round-end') {
+              sfx.qualified();
+              triggerMegaCelebration(fx.type, fx);
+              if (state.view === 'player') vibrate([90, 50, 90, 50, 180]);
+              openQualifiedModal(fx);
+            } else if (fx.type === '4als-step') {
+              sfx.streakStep(fx.streak || 1);
+              triggerMegaCelebration('4als-step', fx);
+              if (state.view === 'player' && fx.playerId === state.playerId) vibrate(55);
+            } else if (fx.type === '4als-win') {
+              sfx.fourInARow();
+              triggerMegaCelebration('4als-win', fx);
+              if (state.view === 'player') vibrate([100, 50, 100, 50, 220]);
+              open4AlsCelebrationModal(fx.playerName || 'Joueur', fx.remainingMs);
+            } else if (fx.type === '4als-finalists') {
+              sfx.fourInARow();
+              triggerMegaCelebration('4als-finalists', fx);
+              if (state.view === 'player') vibrate([100, 40, 100, 40, 200]);
+              open4AlsFinalistsModal(fx.finalists || []);
+            } else if (fx.type === 'point-faf') {
+              sfx.correct();
+              triggerMegaCelebration('point-faf', fx);
+              if (state.view === 'player' && fx.playerId === state.playerId) vibrate([60, 30, 60]);
+            } else if (fx.type === 'faf-victory') {
+              sfx.victory();
+              triggerMegaCelebration('faf-victory', fx);
+              if (state.view === 'player') vibrate([120, 60, 120, 60, 260]);
+              openVictoryModal(fx.playerName || 'Champion', fx.score || 0, fx.targetScore || 12);
+            } else if (fx.type === 'manual-party') {
+              sfx.qualified();
+              triggerMegaCelebration('manual-party', fx);
+              if (state.view === 'player') vibrate([70, 40, 70]);
             }
-            openVictoryModal(winner.name, winner.scoreFaf || 0, room.faf.targetScore || 12);
           }
         }
-        if (!room.faf?.winnerId) {
-          state.lastWinnerId = null;
-        }
-        // Célébration qualification en 9 points gagnants
-        if (room.round === '9pg' && room.ninePG?.lastQualifiedEvent && room.ninePG.lastQualifiedEvent.eventId !== state.lastQualifiedEventId) {
-          state.lastQualifiedEventId = room.ninePG.lastQualifiedEvent.eventId;
-          sfx.qualified();
-          triggerMegaCelebration('9pg-qualified');
-          if (state.view === 'player') {
-            vibrate([90, 50, 90, 50, 180]);
-          }
-          openQualifiedModal(room.ninePG.lastQualifiedEvent);
-        }
-        if (room.round !== '9pg' || !room.ninePG?.lastQualifiedEvent) {
-          const modal = document.getElementById('modal-container');
-          if (modal && modal.dataset.modalType === '9pg-qualified' && !modal.classList.contains('hidden')) {
+
+        // Fermeture auto des modales contextuelles quand l'animateur réinitialise ou change de manche
+        const modal = document.getElementById('modal-container');
+        if (modal && !modal.classList.contains('hidden')) {
+          if (modal.dataset.modalType === '9pg-qualified' && (room.round !== '9pg' || !room.ninePG?.lastQualifiedEvent)) {
             closeModal();
           }
-        }
-        // Célébration 4 à la suite réussi (fin immédiate du passage)
-        if (room.round === '4als' && room.fourALS?.completed && room.fourALS.winEventId && room.fourALS.winEventId !== state.lastFourAlsWinEventId) {
-          state.lastFourAlsWinEventId = room.fourALS.winEventId;
-          const activePlayer = (room.players || []).find(p => p.id === room.fourALS.activePlayerId);
-          sfx.fourInARow();
-          triggerMegaCelebration('4als');
-          if (state.view === 'player') {
-            vibrate([100, 50, 100, 50, 220]);
+          if (modal.dataset.modalType === '4als-win' && (room.round !== '4als' || !room.fourALS?.completed)) {
+            closeModal();
           }
-          if (activePlayer) {
-            open4AlsCelebrationModal(activePlayer.name, room.fourALS.remainingMs);
-          }
-        }
-        // Ferme automatiquement la modale 4ALS si l'animateur passe au joueur suivant ou réinitialise
-        if (room.round !== '4als' || !room.fourALS?.completed) {
-          const modal = document.getElementById('modal-container');
-          if (modal && modal.dataset.modalType === '4als-win' && !modal.classList.contains('hidden')) {
+          if (modal.dataset.modalType === '4als-finalists' && room.round !== '4als') {
             closeModal();
           }
         }
@@ -1226,6 +1600,7 @@
               state.isBusy = false;
               state.playerId = msg.playerId;
               state.room = msg.room;
+              state.lastFxEventId = msg.room.fxEvent?.id || null;
               state.view = 'player';
               state.connectionStatus = 'connected';
               saveSession({ role: 'player', roomCode: code, playerId: msg.playerId, playerName: name });
@@ -1400,27 +1775,35 @@
         if (isCorrect) {
           const pts = n.questionValue || 1;
           const p = state.room.players.find(pl => pl.id === activeId);
-          let justQualified = false;
           if (p) {
             const wasQualified = (p.score9pg || 0) >= 9;
             p.score9pg = Math.min(9, (p.score9pg || 0) + pts);
             if (!wasQualified && p.score9pg >= 9) {
               if (!Array.isArray(n.qualifiedIds)) n.qualifiedIds = [];
               if (!n.qualifiedIds.includes(p.id)) n.qualifiedIds.push(p.id);
-              justQualified = true;
-              n.lastQualifiedEvent = {
+              const finished = is9PGRoundFinished(state.room);
+              const qualPayload = {
                 eventId: Date.now(),
                 playerId: p.id,
                 playerName: p.name,
                 rank: n.qualifiedIds.length,
-                roundFinished: is9PGRoundFinished(state.room)
+                roundFinished: finished
               };
+              n.lastQualifiedEvent = qualPayload;
+              triggerRoomFx(finished ? '9pg-round-end' : '9pg-qualified', qualPayload);
               showToast(`🎉 ${p.name} est qualifié #${n.qualifiedIds.length} !`, 'success');
+            } else {
+              // Feu d'artifice + confettis même sur chaque bonne réponse !
+              triggerRoomFx('point-9pg', {
+                playerId: p.id,
+                playerName: p.name,
+                pts,
+                score: p.score9pg
+              });
             }
           }
           n.activeBuzzerId = null;
           n.lockedOutIds = [];
-          if (!justQualified) sfx.correct();
         } else {
           if (!n.lockedOutIds.includes(activeId)) n.lockedOutIds.push(activeId);
           n.activeBuzzerId = null;
@@ -1503,7 +1886,7 @@
             p.best4als = Math.max(p.best4als || 0, f.currentStreak);
           }
           if (f.currentStreak >= 4) {
-            // Fin immédiate du passage : on fige le chrono et on célèbre le 4 à la suite
+            // Fin immédiate du passage : on fige le chrono et on lance le méga feu d'artifice 4 à la suite
             if (f.running && f.endTimeMs) {
               f.remainingMs = Math.max(0, f.endTimeMs - Date.now());
             }
@@ -1511,14 +1894,48 @@
             f.endTimeMs = null;
             f.completed = true;
             f.winEventId = Date.now();
+            triggerRoomFx('4als-win', {
+              playerId: p?.id || f.activePlayerId,
+              playerName: p?.name || 'Joueur',
+              remainingMs: f.remainingMs
+            });
             if (p) showToast(`🎉 4 à la suite pour ${p.name} !`, 'success');
           } else {
-            sfx.correct();
+            // Célébration progressive sur chaque palier (1, 2, 3) !
+            triggerRoomFx('4als-step', {
+              playerId: p?.id || f.activePlayerId,
+              playerName: p?.name || 'Joueur',
+              streak: f.currentStreak
+            });
           }
         } else {
           f.currentStreak = 0;
           sfx.wrong();
         }
+        broadcastState();
+      }
+
+      function celebrate4AlsFinalists() {
+        if (!state.room) return;
+        const players = state.room.players || [];
+        if (players.length < 2) {
+          showToast('Il faut au moins 2 joueurs pour désigner les finalistes.', 'warn');
+          return;
+        }
+        // Classement par record au 4 à la suite puis par score 9PG
+        const sorted = [...players].sort((a, b) => {
+          if ((b.best4als || 0) !== (a.best4als || 0)) return (b.best4als || 0) - (a.best4als || 0);
+          return (b.score9pg || 0) - (a.score9pg || 0);
+        });
+        const top2 = sorted.slice(0, 2);
+        // Pré-sélectionne automatiquement les 2 finalistes pour le Face-à-Face
+        state.room.faf.finalistIds = top2.map(p => p.id);
+        state.room.faf.winnerId = null;
+        resetFafQuestionState(false);
+
+        triggerRoomFx('4als-finalists', {
+          finalists: top2.map(p => ({ id: p.id, name: p.name, best4als: p.best4als || 0 }))
+        });
         broadcastState();
       }
 
@@ -1698,9 +2115,23 @@
             p.scoreFaf = (p.scoreFaf || 0) + pts;
             if (p.scoreFaf >= target) {
               f.winnerId = p.id;
+              triggerRoomFx('faf-victory', {
+                playerId: p.id,
+                playerName: p.name,
+                score: p.scoreFaf,
+                targetScore: target
+              });
+            } else {
+              // Feu d'artifice proportionnel aux points marqués (+1 à +4) !
+              triggerRoomFx('point-faf', {
+                playerId: p.id,
+                playerName: p.name,
+                pts,
+                score: p.scoreFaf,
+                targetScore: target
+              });
             }
           }
-          sfx.correct();
           resetFafQuestionState(false); // Pré-sélectionne le joueur mené au score
         } else {
           // Mauvaise réponse : perte immédiate de la main au profit de l'adversaire (sans blocage définitif)
@@ -1979,6 +2410,9 @@
               </div>
 
               <div class="flex items-center gap-2">
+                <button id="btn-host-fireworks" title="Lancer un feu d'artifice sur tous les écrans !" class="px-3 py-2 rounded-xl bg-gradient-to-r from-amber-400 to-pink-500 hover:brightness-110 text-slate-950 text-sm font-black shadow transition">
+                  🎆
+                </button>
                 <button id="btn-show-qr" class="px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-sm font-black shadow transition">
                   QR Code
                 </button>
@@ -2176,199 +2610,10 @@
                   </div>
                 `;
               }).join('')}
-            </div>
-
-            <div class="glass-panel rounded-3xl p-6 flex flex-col items-center justify-center ${completed ? 'border-2 border-amber-400 winner-glow' : ''}">
-              <div class="text-xs font-black uppercase tracking-widest ${completed ? 'text-amber-300' : 'text-cyan-300'} mb-4">
-                ${completed ? '🎉 4 À LA SUITE !' : activePlayer ? escapeHtml(activePlayer.name) : 'Sélectionnez un joueur'}
-              </div>
-              <div class="flex flex-col-reverse gap-2.5 w-full max-w-[160px]">
-                ${[1, 2, 3, 4].map(step => `
-                  <div class="h-12 rounded-2xl flex items-center justify-center font-black text-2xl border-2 transition ${streak >= step ? (completed ? 'bg-gradient-to-r from-emerald-400 via-amber-300 to-yellow-400 border-white text-slate-950 shadow-xl scale-105' : 'bg-gradient-to-r from-amber-400 to-yellow-500 border-amber-200 text-slate-950 shadow-lg') : 'bg-slate-950/60 border-slate-700 text-slate-500'}">
-                    ${step}
-                  </div>
-                `).join('')}
-              </div>
-            </div>
-
-            <div class="glass-panel rounded-3xl p-6 flex flex-col justify-between gap-4">
-              <div class="text-center bg-slate-950/70 rounded-2xl p-5 border ${completed ? 'border-amber-400/70' : 'border-slate-700/60'}">
-                <div class="text-xs font-black uppercase tracking-widest text-slate-400 mb-1">${completed ? 'Passage terminé' : 'Chrono'}</div>
-                <div data-timer-4als class="text-6xl font-black ${completed ? 'text-emerald-300' : 'text-amber-300'} tabular-nums">${Math.ceil((f.remainingMs ?? 40000) / 1000)}s</div>
-              </div>
-              <div class="grid grid-cols-2 gap-3">
-                <button id="btn-4als-toggle" ${!activePlayer || completed ? 'disabled' : ''} class="py-3.5 rounded-2xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 font-black transition">
-                  ${f.running ? '⏸ Pause' : '▶ Lancer'}
+              ${players.length >= 2 ? `
+                <button id="btn-4als-finalists" class="w-full mt-2 py-3.5 rounded-2xl bg-gradient-to-r from-amber-400 via-yellow-300 to-cyan-400 hover:brightness-110 text-slate-950 font-black text-sm shadow-lg transition">
+                  🏆 Révéler &amp; Célébrer les 2 finalistes 🎆
                 </button>
-                <button id="btn-4als-reset" class="py-3.5 rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold transition">
-                  ↺ Reset
-                </button>
-                <button id="btn-4als-good" ${!activePlayer || completed ? 'disabled' : ''} class="py-4 rounded-2xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-black transition">
-                  ✓ Bonne (+1)
-                </button>
-                <button id="btn-4als-bad" ${!activePlayer || completed ? 'disabled' : ''} class="py-4 rounded-2xl bg-rose-500 hover:bg-rose-400 disabled:opacity-40 text-white font-black transition">
-                  ✗ Mauvaise (0)
-                </button>
-              </div>
-            </div>
-          </section>
-        `;
-      }
-
-      function renderFafProportionalBar(room) {
-        const players = room.players || [];
-        const f = room.faf || {};
-        const cfg = getFafModeConfig(f.mode);
-        const totalMs = f.totalDurationMs || cfg.totalMs;
-        const remMs = f.running && f.endTimeMs
-          ? Math.max(0, f.endTimeMs - getSyncedNow())
-          : (f.remainingMs ?? totalMs);
-        const elapsedPct = Math.max(0, Math.min(100, ((totalMs - remMs) / totalMs) * 100));
-
-        const widths = [40, 30, 20, 10];
-        const ptsArr = [4, 3, 2, 1];
-        const hasTwo = (f.finalistIds || []).length === 2;
-
-        return `
-          <div class="space-y-2">
-            <!-- Barre proportionnelle 40% | 30% | 20% | 10% -->
-            <div class="relative rounded-2xl overflow-hidden border border-cyan-400/35 bg-slate-950/90 h-20 flex select-none">
-              ${ptsArr.map((pt, idx) => {
-                const isCurrent = f.currentZoneIndex === idx && !f.timedOut;
-                const isPassed = idx < (f.currentZoneIndex || 0) || f.timedOut;
-                const ownerId = hasTwo ? getFafZoneOwner(f, idx) : null;
-                const owner = players.find(p => p.id === ownerId);
-                const ownerFirst = owner ? owner.name.slice(0, 8) : '';
-                const bgClass = isCurrent
-                  ? 'bg-gradient-to-b from-amber-400/30 to-amber-500/15 border-amber-300/60'
-                  : isPassed
-                    ? 'bg-slate-900/90 opacity-45'
-                    : idx % 2 === 0
-                      ? 'bg-cyan-950/60'
-                      : 'bg-blue-950/60';
-                return `
-                  <div style="width:${widths[idx]}%" class="relative h-full flex flex-col items-center justify-center border-r last:border-r-0 border-slate-700/80 px-1 transition ${bgClass}">
-                    <span class="text-xl sm:text-2xl font-black leading-none ${isCurrent ? 'text-amber-300 scale-110' : 'text-white'}">${pt}</span>
-                    <span class="text-[10px] font-bold text-slate-300 leading-tight mt-0.5">${cfg.zones[idx]}s</span>
-                    ${ownerFirst ? `<span class="text-[9px] sm:text-[10px] font-black uppercase tracking-tight truncate max-w-full ${isCurrent ? 'text-amber-200' : 'text-cyan-300/80'}">${escapeHtml(ownerFirst)}</span>` : ''}
-                  </div>
-                `;
-              }).join('')}
-
-              <!-- Voile de progression écoulée -->
-              <div data-faf-elapsed class="pointer-events-none absolute inset-y-0 left-0 bg-slate-950/55 transition-none" style="width:${elapsedPct}%"></div>
-              <!-- Curseur vertical fluide -->
-              <div data-faf-cursor class="pointer-events-none absolute inset-y-0 w-1 bg-amber-300 shadow-[0_0_12px_#fcd34d]" style="left:${elapsedPct}%"></div>
-            </div>
-          </div>
-        `;
-      }
-
-      function renderFinalistCard(player, faf, slot) {
-        if (!player) {
-          return `
-            <div class="rounded-3xl p-6 border-2 border-dashed border-slate-700 text-center text-slate-500 font-bold">
-              Sélectionnez le finaliste ${slot}
-            </div>
-          `;
-        }
-        const target = faf.targetScore || 12;
-        const isBuzzed = player.id === faf.buzzedPlayerId;
-        const hasHand = player.id === faf.handPlayerId && !faf.timedOut && !faf.winnerId;
-        const score = player.scoreFaf || 0;
-        const pct = Math.min(100, (score / target) * 100);
-
-        let cardClass = 'bg-slate-950/60 border-slate-700';
-        let badgeHtml = '';
-        if (faf.winnerId === player.id) {
-          cardClass = 'bg-amber-500/20 border-amber-400 winner-glow';
-          badgeHtml = '<span class="px-2.5 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[10px] font-black uppercase">🏆 CHAMPION</span>';
-        } else if (isBuzzed) {
-          cardClass = 'bg-amber-500/20 border-amber-400 scale-[1.02]';
-          badgeHtml = '<span class="px-2.5 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[10px] font-black uppercase animate-pulse">A BUZZÉ !</span>';
-        } else if (hasHand) {
-          cardClass = 'bg-cyan-500/15 border-cyan-400';
-          badgeHtml = '<span class="px-2.5 py-0.5 rounded-full bg-cyan-400/20 border border-cyan-300/60 text-cyan-200 text-[10px] font-black uppercase">A LA MAIN</span>';
-        }
-
-        return `
-          <div class="rounded-3xl p-6 border-2 text-center transition ${cardClass}">
-            <div class="flex items-center justify-center gap-2 mb-1">
-              ${renderOnlineDot(player.online)}
-              <span class="text-xl font-black text-white truncate">${escapeHtml(player.name)}</span>
-            </div>
-            <div class="h-5 mb-2 flex items-center justify-center">${badgeHtml}</div>
-            <div class="text-6xl font-black text-amber-300 mb-3">${score}</div>
-            <div class="h-3 rounded-full bg-slate-800 overflow-hidden mb-1">
-              <div class="h-full bg-gradient-to-r from-amber-400 to-yellow-300 transition-all" style="width:${pct}%"></div>
-            </div>
-            <div class="text-xs font-bold text-slate-400">Objectif : ${target} pts</div>
-          </div>
-        `;
-      }
-
-      function renderHostFaf(room) {
-        const players = room.players || [];
-        const f = room.faf || {};
-        const finalists = (f.finalistIds || []).map(id => players.find(p => p.id === id)).filter(Boolean);
-        const buzzedPlayer = players.find(p => p.id === f.buzzedPlayerId);
-        const handPlayer = players.find(p => p.id === f.handPlayerId);
-        const target = f.targetScore || 12;
-
-        return `
-          <section class="glass-panel rounded-3xl p-6 space-y-6">
-            <!-- En-tête + réglages officiel (seuil 9/12/15 & chrono 20s/30s) -->
-            <div class="flex flex-wrap items-center justify-between gap-4">
-              <div>
-                <div class="text-xs font-black uppercase tracking-widest text-amber-300">Manche 3 • Objectif ${target} points</div>
-                <h2 class="text-2xl font-black text-white">Face-à-Face / Jeu décisif</h2>
-              </div>
-              <div class="flex flex-wrap items-center gap-3">
-                <div class="flex items-center gap-1 bg-slate-950/70 p-1 rounded-xl border border-slate-700/70">
-                  ${Object.entries(FAF_MODES).map(([key, cfg]) => `
-                    <button data-faf-mode="${key}"
-                      class="px-2.5 py-1.5 rounded-lg text-xs font-black transition ${f.mode === key ? 'bg-cyan-500 text-slate-950' : 'text-slate-300 hover:bg-slate-800'}">
-                      ${cfg.label}
-                    </button>
-                  `).join('')}
-                </div>
-                <div class="flex items-center gap-1 bg-slate-950/70 p-1 rounded-xl border border-slate-700/70">
-                  <span class="text-[10px] font-bold uppercase text-slate-400 px-1.5">Seuil</span>
-                  ${[9, 12, 15].map(sc => `
-                    <button data-faf-target="${sc}"
-                      class="px-2.5 py-1.5 rounded-lg text-xs font-black transition ${target === sc ? 'bg-amber-400 text-slate-950' : 'text-slate-300 hover:bg-slate-800'}">
-                      ${sc}
-                    </button>
-                  `).join('')}
-                </div>
-              </div>
-            </div>
-
-            <!-- Sélection des 2 finalistes -->
-            <div class="flex flex-wrap items-center justify-between gap-3 bg-slate-950/50 rounded-2xl p-4 border border-slate-700/60">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="text-xs font-black uppercase tracking-wider text-slate-400 mr-1">Finalistes :</span>
-                ${players.map(p => {
-                  const selected = (f.finalistIds || []).includes(p.id);
-                  return `
-                    <button data-faf-finalist="${p.id}"
-                      class="px-3.5 py-2 rounded-xl text-sm font-black border transition ${selected ? 'bg-amber-400 border-amber-300 text-slate-950' : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500'}">
-                      ${selected ? '★ ' : ''}${escapeHtml(p.name)}
-                    </button>
-                  `;
-                }).join('')}
-              </div>
-
-              ${finalists.length === 2 ? `
-                <div class="flex flex-wrap items-center gap-2">
-                  <span class="text-xs font-black uppercase tracking-wider text-cyan-300">Qui commence :</span>
-                  ${finalists.map(p => `
-                    <button data-faf-starter="${p.id}"
-                      class="px-3 py-1.5 rounded-xl text-xs font-black border transition ${f.starterId === p.id ? 'bg-cyan-500 border-cyan-300 text-slate-950' : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500'}">
-                      ${escapeHtml(p.name)}
-                    </button>
-                  `).join('')}
-                </div>
               ` : ''}
             </div>
 
@@ -2448,6 +2693,11 @@
 
         const qrBtn = document.getElementById('btn-show-qr');
         if (qrBtn) qrBtn.onclick = () => openQrModal(state.roomCode);
+        const fwBtn = document.getElementById('btn-host-fireworks');
+        if (fwBtn) fwBtn.onclick = () => {
+          triggerRoomFx('manual-party');
+          broadcastState();
+        };
         const inlineCopy = document.getElementById('btn-inline-copy-link');
         if (inlineCopy) inlineCopy.onclick = () => copyTextToClipboard(getJoinUrl(state.roomCode));
         renderInlineQrCode(state.roomCode);
@@ -2475,6 +2725,7 @@
         const b4r = document.getElementById('btn-4als-reset'); if (b4r) b4r.onclick = resetTimer4ALS;
         const b4g = document.getElementById('btn-4als-good'); if (b4g) b4g.onclick = () => judge4ALS(true);
         const b4b = document.getElementById('btn-4als-bad'); if (b4b) b4b.onclick = () => judge4ALS(false);
+        const b4fin = document.getElementById('btn-4als-finalists'); if (b4fin) b4fin.onclick = celebrate4AlsFinalists;
 
         // Face-à-Face
         document.querySelectorAll('[data-faf-finalist]').forEach(btn => {
@@ -2734,6 +2985,7 @@
       function init() {
         if (initialized) return;
         initialized = true;
+        initFxCanvas();
 
         const params = new URLSearchParams(window.location.search);
         const urlRoom = (params.get('room') || '').trim().toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
