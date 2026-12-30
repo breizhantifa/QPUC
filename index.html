@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>QPUC Live — Animateur &amp; Buzzers</title>
   <script src="https://cdn.tailwindcss.com"></script>
-  <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -382,13 +382,16 @@
           },
           faf: {
             finalistIds: [],
+            starterId: null,
+            handPlayerId: null,
+            buzzedPlayerId: null,
             currentPoints: 4,
+            stepDurationMs: 5000,
+            stepRemainingMs: 5000,
             running: false,
             stepEndTimeMs: null,
-            stepDurationMs: 4000,
-            activePlayerId: null,
+            timedOut: false,
             buzzEventId: 0,
-            lockedOutIds: [],
             winnerId: null
           }
         };
@@ -423,10 +426,10 @@
             vibrate([80, 40, 80]);
           }
         }
-        if (room.round === 'faf' && room.faf?.activePlayerId && room.faf.buzzEventId !== state.lastBuzzEventId) {
+        if (room.round === 'faf' && room.faf?.buzzedPlayerId && room.faf.buzzEventId !== state.lastBuzzEventId) {
           state.lastBuzzEventId = room.faf.buzzEventId;
           sfx.buzz();
-          if (state.view === 'player' && room.faf.activePlayerId === state.playerId) {
+          if (state.view === 'player' && room.faf.buzzedPlayerId === state.playerId) {
             vibrate([80, 40, 80]);
           }
         }
@@ -755,8 +758,9 @@
           state.room.fourALS.endTimeMs = null;
         }
         state.room.faf.finalistIds = state.room.faf.finalistIds.filter(id => id !== playerId);
-        if (state.room.faf.activePlayerId === playerId) state.room.faf.activePlayerId = null;
-        state.room.faf.lockedOutIds = state.room.faf.lockedOutIds.filter(id => id !== playerId);
+        if (state.room.faf.starterId === playerId) state.room.faf.starterId = state.room.faf.finalistIds[0] || null;
+        if (state.room.faf.handPlayerId === playerId) state.room.faf.handPlayerId = state.room.faf.starterId;
+        if (state.room.faf.buzzedPlayerId === playerId) state.room.faf.buzzedPlayerId = null;
         broadcastState();
       }
 
@@ -826,23 +830,25 @@
       // --- 4 À LA SUITE ---
       function selectPlayer4ALS(playerId) {
         if (!state.room) return;
-        state.room.fourALS.activePlayerId = playerId;
-        state.room.fourALS.currentStreak = 0;
-        state.room.fourALS.remainingMs = 40000;
-        state.room.fourALS.running = false;
-        state.room.fourALS.endTimeMs = null;
+        const f = state.room.fourALS;
+        f.activePlayerId = playerId;
+        f.currentStreak = 0;
+        f.remainingMs = f.durationMs || 40000;
+        f.running = false;
+        f.endTimeMs = null;
         broadcastState();
       }
 
       function toggleTimer4ALS() {
         if (!state.room) return;
         const f = state.room.fourALS;
+        if (!f.activePlayerId) return;
         if (f.running) {
           f.remainingMs = Math.max(0, (f.endTimeMs || Date.now()) - Date.now());
           f.running = false;
           f.endTimeMs = null;
         } else {
-          const rem = f.remainingMs > 0 ? f.remainingMs : 40000;
+          const rem = f.remainingMs > 0 ? f.remainingMs : (f.durationMs || 40000);
           f.running = true;
           f.endTimeMs = Date.now() + rem;
         }
@@ -851,21 +857,24 @@
 
       function resetTimer4ALS() {
         if (!state.room) return;
-        state.room.fourALS.running = false;
-        state.room.fourALS.remainingMs = 40000;
-        state.room.fourALS.endTimeMs = null;
-        state.room.fourALS.currentStreak = 0;
+        const f = state.room.fourALS;
+        f.running = false;
+        f.remainingMs = f.durationMs || 40000;
+        f.endTimeMs = null;
+        f.currentStreak = 0;
         broadcastState();
       }
 
       function judge4ALS(isCorrect) {
         if (!state.room) return;
         const f = state.room.fourALS;
-        if (!f.activePlayerId) return;
+        const activeId = f.activePlayerId;
+        if (!activeId) return;
         if (isCorrect) {
-          f.currentStreak = Math.min(4, (f.currentStreak || 0) + 1);
-          const p = state.room.players.find(pl => pl.id === f.activePlayerId);
-          if (p) p.best4als = Math.max(p.best4als || 0, f.currentStreak);
+          const next = Math.min(4, (f.currentStreak || 0) + 1);
+          f.currentStreak = next;
+          const p = state.room.players.find(pl => pl.id === activeId);
+          if (p) p.best4als = Math.max(p.best4als || 0, next);
           sfx.correct();
         } else {
           f.currentStreak = 0;
@@ -874,7 +883,39 @@
         broadcastState();
       }
 
-      // --- FACE-À-FACE / JEU DÉCISIF ---
+      // --- FACE-À-FACE / JEU DÉCISIF (RÈGLES EXACTES DE L'ÉMISSION) ---
+      function getOtherFinalistId(faf, playerId) {
+        return (faf.finalistIds || []).find(id => id !== playerId) || null;
+      }
+
+      function getScheduledFafOwner(faf, pt) {
+        if (!faf.starterId) return null;
+        const otherId = getOtherFinalistId(faf, faf.starterId);
+        // Palier 4 -> starter, 3 -> other, 2 -> starter, 1 -> other
+        return pt % 2 === 0 ? faf.starterId : otherId;
+      }
+
+      function getTrailingFinalistId(room) {
+        const ids = room.faf?.finalistIds || [];
+        if (ids.length < 2) return ids[0] || null;
+        const p1 = (room.players || []).find(p => p.id === ids[0]);
+        const p2 = (room.players || []).find(p => p.id === ids[1]);
+        if (!p1 || !p2) return ids[0];
+        if ((p2.scoreFaf || 0) < (p1.scoreFaf || 0)) return p2.id;
+        return p1.id;
+      }
+
+      function resetFafQuestionState(f, starterId) {
+        f.starterId = starterId;
+        f.handPlayerId = starterId;
+        f.buzzedPlayerId = null;
+        f.currentPoints = 4;
+        f.stepRemainingMs = f.stepDurationMs || 5000;
+        f.running = false;
+        f.stepEndTimeMs = null;
+        f.timedOut = false;
+      }
+
       function toggleFinalist(playerId) {
         if (!state.room) return;
         const f = state.room.faf;
@@ -888,21 +929,30 @@
           }
           f.finalistIds.push(playerId);
         }
-        f.activePlayerId = null;
-        f.lockedOutIds = [];
-        f.running = false;
-        f.stepEndTimeMs = null;
-        f.currentPoints = 4;
         f.winnerId = null;
+        const nextStarter = f.finalistIds.length === 2 ? getTrailingFinalistId(state.room) : (f.finalistIds[0] || null);
+        resetFafQuestionState(f, nextStarter);
         broadcastState();
       }
 
-      function setManualFafPoints(pt) {
+      function setFafStarter(playerId) {
         if (!state.room) return;
         const f = state.room.faf;
-        f.currentPoints = pt;
-        if (f.running) {
-          f.stepEndTimeMs = Date.now() + (f.stepDurationMs || 4000);
+        if (f.running || f.buzzedPlayerId) {
+          showToast('Mettez en pause ou passez à la question suivante pour changer qui commence.', 'warn');
+          return;
+        }
+        if (!f.finalistIds.includes(playerId)) return;
+        resetFafQuestionState(f, playerId);
+        broadcastState();
+      }
+
+      function setFafStepDuration(ms) {
+        if (!state.room) return;
+        const f = state.room.faf;
+        f.stepDurationMs = ms;
+        if (!f.running && !f.buzzedPlayerId && f.currentPoints === 4) {
+          f.stepRemainingMs = ms;
         }
         broadcastState();
       }
@@ -914,13 +964,27 @@
           showToast('Sélectionnez d’abord 2 finalistes.', 'warn');
           return;
         }
+        if (!f.starterId || !f.finalistIds.includes(f.starterId)) {
+          showToast('Désignez d’abord qui a la main au départ.', 'warn');
+          return;
+        }
+        if (f.winnerId || f.timedOut) {
+          showToast('Passez à la question suivante.', 'info');
+          return;
+        }
+        if (f.buzzedPlayerId) {
+          showToast('Validez d’abord la réponse en cours (Bonne ou Mauvaise).', 'warn');
+          return;
+        }
         if (f.running) {
+          f.stepRemainingMs = Math.max(0, (f.stepEndTimeMs || Date.now()) - Date.now());
           f.running = false;
           f.stepEndTimeMs = null;
         } else {
+          if (!f.handPlayerId) f.handPlayerId = getScheduledFafOwner(f, f.currentPoints);
+          const rem = f.stepRemainingMs > 0 ? f.stepRemainingMs : (f.stepDurationMs || 5000);
           f.running = true;
-          f.activePlayerId = null;
-          f.stepEndTimeMs = Date.now() + (f.stepDurationMs || 4000);
+          f.stepEndTimeMs = Date.now() + rem;
         }
         broadcastState();
       }
@@ -928,12 +992,14 @@
       function handleHostBuzzFaf(playerId) {
         if (!state.room || state.room.round !== 'faf') return;
         const f = state.room.faf;
-        if (!f.finalistIds.includes(playerId)) return;
-        if (f.activePlayerId || f.winnerId) return;
-        if (f.lockedOutIds.includes(playerId)) return;
-        f.activePlayerId = playerId;
+        // Buzzer strictement exclusif : uniquement le joueur qui a la main pendant que le décompte tourne
+        if (!f.running || f.buzzedPlayerId || f.timedOut || f.winnerId) return;
+        if (f.handPlayerId !== playerId) return;
+
+        f.stepRemainingMs = Math.max(0, (f.stepEndTimeMs || Date.now()) - Date.now());
         f.running = false;
         f.stepEndTimeMs = null;
+        f.buzzedPlayerId = playerId;
         f.buzzEventId = Date.now();
         broadcastState();
       }
@@ -941,27 +1007,29 @@
       function judgeFaf(isCorrect) {
         if (!state.room) return;
         const f = state.room.faf;
-        const activeId = f.activePlayerId;
-        if (!activeId) return;
+        const buzzedId = f.buzzedPlayerId;
+        if (!buzzedId) return;
+
         if (isCorrect) {
           const pts = f.currentPoints || 1;
-          const p = state.room.players.find(pl => pl.id === activeId);
+          const p = state.room.players.find(pl => pl.id === buzzedId);
           if (p) {
             p.scoreFaf = (p.scoreFaf || 0) + pts;
             if (p.scoreFaf >= 12) f.winnerId = p.id;
           }
-          f.currentPoints = 4;
-          f.running = false;
-          f.stepEndTimeMs = null;
-          f.activePlayerId = null;
-          f.lockedOutIds = [];
+          const nextStarter = getTrailingFinalistId(state.room);
+          resetFafQuestionState(f, nextStarter);
           sfx.correct();
         } else {
-          if (!f.lockedOutIds.includes(activeId)) f.lockedOutIds.push(activeId);
-          const otherId = f.finalistIds.find(id => id !== activeId && !f.lockedOutIds.includes(id)) || null;
-          f.activePlayerId = otherId;
-          f.running = false;
-          f.stepEndTimeMs = null;
+          // Mauvaise réponse : pas de blocage définitif, la main passe immédiatement à l'adversaire
+          // et le décompte reprend sur le palier en cours (min 800 ms pour réagir)
+          const otherId = getOtherFinalistId(f, buzzedId);
+          const rem = Math.max(800, f.stepRemainingMs || 0);
+          f.buzzedPlayerId = null;
+          f.handPlayerId = otherId;
+          f.stepRemainingMs = rem;
+          f.running = true;
+          f.stepEndTimeMs = Date.now() + rem;
           sfx.wrong();
         }
         broadcastState();
@@ -970,11 +1038,8 @@
       function nextQuestionFaf() {
         if (!state.room) return;
         const f = state.room.faf;
-        f.currentPoints = 4;
-        f.running = false;
-        f.stepEndTimeMs = null;
-        f.activePlayerId = null;
-        f.lockedOutIds = [];
+        const nextStarter = f.finalistIds.length === 2 ? getTrailingFinalistId(state.room) : (f.finalistIds[0] || null);
+        resetFafQuestionState(f, nextStarter);
         broadcastState();
       }
 
@@ -982,12 +1047,9 @@
         if (!state.room) return;
         state.room.players.forEach(p => { p.scoreFaf = 0; });
         const f = state.room.faf;
-        f.currentPoints = 4;
-        f.running = false;
-        f.stepEndTimeMs = null;
-        f.activePlayerId = null;
-        f.lockedOutIds = [];
         f.winnerId = null;
+        const nextStarter = f.finalistIds[0] || null;
+        resetFafQuestionState(f, nextStarter);
         showToast('Scores Face-à-Face réinitialisés.', 'info');
         broadcastState();
       }
@@ -1037,25 +1099,36 @@
           // 2) Décompte par paliers 4 -> 3 -> 2 -> 1 (Face-à-Face)
           if (room.round === 'faf') {
             const f = room.faf;
+            const dur = f.stepDurationMs || 5000;
             if (f.running && f.stepEndTimeMs && state.view === 'host') {
               if (Date.now() >= f.stepEndTimeMs) {
                 const nextPts = (f.currentPoints || 4) - 1;
                 if (nextPts >= 1) {
                   sfx.step();
                   f.currentPoints = nextPts;
-                  f.stepEndTimeMs = Date.now() + (f.stepDurationMs || 4000);
+                  // La main passe au titulaire prévu du palier (4=starter, 3=other, 2=starter, 1=other)
+                  f.handPlayerId = getScheduledFafOwner(f, nextPts);
+                  f.stepRemainingMs = dur;
+                  f.stepEndTimeMs = Date.now() + dur;
                   broadcastState();
                 } else {
                   sfx.timeout();
                   f.running = false;
                   f.stepEndTimeMs = null;
+                  f.stepRemainingMs = 0;
+                  f.timedOut = true;
                   broadcastState();
                 }
               }
             }
-            const pct = (f.running && f.stepEndTimeMs)
-              ? Math.max(0, Math.min(100, ((f.stepEndTimeMs - now) / (f.stepDurationMs || 4000)) * 100))
-              : 100;
+            let pct = 100;
+            if (f.running && f.stepEndTimeMs) {
+              pct = Math.max(0, Math.min(100, ((f.stepEndTimeMs - now) / dur) * 100));
+            } else if (f.timedOut) {
+              pct = 0;
+            } else {
+              pct = Math.max(0, Math.min(100, ((f.stepRemainingMs ?? dur) / dur) * 100));
+            }
             document.querySelectorAll('[data-faf-progress]').forEach(el => {
               el.style.width = `${pct}%`;
             });
@@ -1388,7 +1461,10 @@
         const players = room.players || [];
         const f = room.faf || {};
         const finalists = (f.finalistIds || []).map(id => players.find(p => p.id === id)).filter(Boolean);
-        const activePlayer = players.find(p => p.id === f.activePlayerId);
+        const handPlayer = players.find(p => p.id === f.handPlayerId);
+        const buzzedPlayer = players.find(p => p.id === f.buzzedPlayerId);
+        const durSec = Math.round((f.stepDurationMs || 5000) / 1000);
+        const canChangeStarter = !f.running && !f.buzzedPlayerId;
 
         return `
           <section class="glass-panel rounded-3xl p-6 space-y-6">
@@ -1397,7 +1473,16 @@
                 <div class="text-xs font-black uppercase tracking-widest text-amber-300">Manche 3 • Objectif 12 points</div>
                 <h2 class="text-2xl font-black text-white">Face-à-Face / Jeu décisif</h2>
               </div>
-              <div class="flex flex-wrap gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <div class="flex items-center gap-1 bg-slate-950/70 p-1 rounded-xl border border-slate-700/70 mr-1">
+                  <span class="text-[11px] font-bold text-slate-400 px-2">Palier :</span>
+                  ${[4, 5].map(s => `
+                    <button data-faf-dur="${s * 1000}"
+                      class="px-2.5 py-1 rounded-lg text-xs font-black transition ${durSec === s ? 'bg-cyan-500 text-slate-950' : 'text-slate-300 hover:bg-slate-800'}">
+                      ${s}s
+                    </button>
+                  `).join('')}
+                </div>
                 ${players.map(p => {
                   const selected = (f.finalistIds || []).includes(p.id);
                   return `
@@ -1413,24 +1498,55 @@
               </div>
             </div>
 
+            ${finalists.length === 2 ? `
+              <div class="flex flex-wrap items-center justify-center gap-3 bg-slate-950/60 border border-slate-700/70 rounded-2xl px-4 py-3">
+                <span class="text-xs font-black uppercase tracking-wider text-slate-400">Qui a la main au départ ?</span>
+                <div class="flex gap-2">
+                  ${finalists.map(p => `
+                    <button data-faf-starter="${p.id}" ${!canChangeStarter ? 'disabled' : ''}
+                      class="px-4 py-2 rounded-xl text-sm font-black border transition disabled:opacity-60 ${f.starterId === p.id ? 'bg-cyan-500 border-cyan-300 text-slate-950 shadow' : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500'}">
+                      ${f.starterId === p.id ? '▶ ' : ''}${escapeHtml(p.name)}
+                    </button>
+                  `).join('')}
+                </div>
+              </div>
+            ` : ''}
+
             <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 items-center">
               ${renderFinalistCard(finalists[0], f, 1)}
 
               <div class="bg-slate-950/80 rounded-3xl p-6 border border-cyan-400/30 text-center space-y-4">
-                <div class="text-xs font-black uppercase tracking-widest text-cyan-300">Palier en jeu (cliquable)</div>
-                <div class="flex justify-center gap-2">
-                  ${[4, 3, 2, 1].map(pt => `
-                    <button data-faf-step="${pt}"
-                      class="w-12 h-12 rounded-2xl flex items-center justify-center text-2xl font-black border-2 transition ${f.currentPoints === pt ? 'bg-amber-400 border-amber-200 text-slate-950 scale-110 shadow-lg' : 'bg-slate-900 border-slate-700 text-slate-400 hover:border-slate-500'}">
-                      ${pt}
-                    </button>
-                  `).join('')}
+                <div class="text-xs font-black uppercase tracking-widest text-cyan-300">Décompte des paliers</div>
+                <div class="grid grid-cols-4 gap-2">
+                  ${[4, 3, 2, 1].map(pt => {
+                    const ownerId = getScheduledFafOwner(f, pt);
+                    const owner = players.find(p => p.id === ownerId);
+                    const isCurrent = f.currentPoints === pt && !f.timedOut;
+                    const isPast = f.timedOut || pt > f.currentPoints;
+                    return `
+                      <div class="flex flex-col items-center gap-1.5">
+                        <div class="w-full h-14 rounded-2xl flex items-center justify-center text-2xl font-black border-2 transition ${isCurrent ? 'bg-amber-400 border-amber-200 text-slate-950 scale-105 shadow-lg' : isPast ? 'bg-slate-900/40 border-slate-800 text-slate-600' : 'bg-slate-900 border-slate-700 text-slate-300'}">
+                          ${pt}
+                        </div>
+                        <span class="text-[11px] font-bold truncate max-w-full ${isCurrent ? 'text-amber-300' : 'text-slate-400'}">
+                          ${owner ? escapeHtml(owner.name.slice(0, 7)) : '—'}
+                        </span>
+                      </div>
+                    `;
+                  }).join('')}
                 </div>
                 <div class="h-3 rounded-full bg-slate-800 overflow-hidden">
-                  <div data-faf-progress class="h-full bg-gradient-to-r from-cyan-400 to-amber-400 transition-all duration-100" style="width: 100%"></div>
+                  <div data-faf-progress class="h-full bg-gradient-to-r from-cyan-400 to-amber-400 transition-all duration-75" style="width: 100%"></div>
                 </div>
-                <div class="text-sm font-bold text-slate-300">
-                  ${activePlayer ? `Main à <span class="text-amber-300">${escapeHtml(activePlayer.name)}</span>` : f.running ? 'Décompte en cours…' : 'En pause'}
+                <div class="text-sm font-black">
+                  ${buzzedPlayer
+                    ? `<span class="text-amber-300">🔔 ${escapeHtml(buzzedPlayer.name)} répond !</span>`
+                    : f.timedOut
+                      ? `<span class="text-rose-400">⏱ Temps écoulé !</span>`
+                      : handPlayer
+                        ? `<span class="text-cyan-300">Main à ${escapeHtml(handPlayer.name)}</span> ${f.running ? '<span class="text-slate-400 font-semibold">(en cours)</span>' : '<span class="text-slate-500 font-semibold">(en pause)</span>'}`
+                        : `<span class="text-slate-400">Sélectionnez 2 finalistes</span>`
+                  }
                 </div>
               </div>
 
@@ -1438,13 +1554,13 @@
             </div>
 
             <div class="grid grid-cols-2 lg:grid-cols-5 gap-3">
-              <button id="btn-faf-toggle" class="py-4 rounded-2xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black transition">
+              <button id="btn-faf-toggle" ${finalists.length < 2 || f.buzzedPlayerId || f.timedOut || f.winnerId ? 'disabled' : ''} class="py-4 rounded-2xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 font-black transition">
                 ${f.running ? '⏸ Pause' : '▶ Lancer décompte'}
               </button>
-              <button id="btn-faf-good" ${!activePlayer ? 'disabled' : ''} class="py-4 rounded-2xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-black transition">
+              <button id="btn-faf-good" ${!buzzedPlayer ? 'disabled' : ''} class="py-4 rounded-2xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-black transition">
                 ✓ Bonne (+${f.currentPoints || 4})
               </button>
-              <button id="btn-faf-bad" ${!activePlayer ? 'disabled' : ''} class="py-4 rounded-2xl bg-rose-500 hover:bg-rose-400 disabled:opacity-40 text-white font-black transition">
+              <button id="btn-faf-bad" ${!buzzedPlayer ? 'disabled' : ''} class="py-4 rounded-2xl bg-rose-500 hover:bg-rose-400 disabled:opacity-40 text-white font-black transition">
                 ✗ Mauvaise (Passer)
               </button>
               <button id="btn-faf-next" class="py-4 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black transition">
@@ -1466,12 +1582,20 @@
             </div>
           `;
         }
-        const isActive = player.id === faf.activePlayerId;
-        const isLocked = (faf.lockedOutIds || []).includes(player.id);
+        const isBuzzed = player.id === faf.buzzedPlayerId;
+        const hasHand = player.id === faf.handPlayerId && !faf.timedOut && !faf.winnerId;
         const score = player.scoreFaf || 0;
         const pct = Math.min(100, (score / 12) * 100);
         return `
-          <div class="rounded-3xl p-6 border-2 text-center transition ${isActive ? 'bg-amber-500/15 border-amber-400 scale-[1.02]' : isLocked ? 'border-rose-500/40 opacity-60' : 'bg-slate-950/60 border-slate-700'}">
+          <div class="rounded-3xl p-6 border-2 text-center transition ${isBuzzed ? 'bg-amber-500/20 border-amber-400 scale-[1.03] shadow-xl' : hasHand ? 'bg-cyan-500/15 border-cyan-400 scale-[1.01]' : 'bg-slate-950/60 border-slate-700'}">
+            <div class="h-6 mb-1">
+              ${isBuzzed
+                ? '<span class="px-2.5 py-0.5 rounded-full bg-amber-400 text-slate-950 text-[11px] font-black uppercase">🔔 Répond !</span>'
+                : hasHand
+                  ? '<span class="px-2.5 py-0.5 rounded-full bg-cyan-400/20 border border-cyan-400/50 text-cyan-300 text-[11px] font-black uppercase">A la main</span>'
+                  : ''
+              }
+            </div>
             <div class="flex items-center justify-center gap-2 text-xl font-black text-white mb-1">
               ${renderOnlineDot(player.online)}
               <span>${escapeHtml(player.name)}</span>
@@ -1525,8 +1649,11 @@
         document.querySelectorAll('[data-faf-finalist]').forEach(btn => {
           btn.onclick = () => toggleFinalist(btn.dataset.fafFinalist);
         });
-        document.querySelectorAll('[data-faf-step]').forEach(btn => {
-          btn.onclick = () => setManualFafPoints(Number(btn.dataset.fafStep));
+        document.querySelectorAll('[data-faf-starter]').forEach(btn => {
+          btn.onclick = () => setFafStarter(btn.dataset.fafStarter);
+        });
+        document.querySelectorAll('[data-faf-dur]').forEach(btn => {
+          btn.onclick = () => setFafStepDuration(Number(btn.dataset.fafDur));
         });
         const bft = document.getElementById('btn-faf-toggle'); if (bft) bft.onclick = toggleFafCountdown;
         const bfg = document.getElementById('btn-faf-good'); if (bfg) bfg.onclick = () => judgeFaf(true);
@@ -1624,36 +1751,85 @@
       }
 
       function renderPlayerFaf(room) {
+        const players = room.players || [];
         const f = room.faf || {};
         const isFinalist = (f.finalistIds || []).includes(state.playerId);
-        const isMine = f.activePlayerId === state.playerId;
-        const isOther = f.activePlayerId && !isMine;
-        const isLocked = (f.lockedOutIds || []).includes(state.playerId);
-        const disabled = state.connectionStatus !== 'connected' || !isFinalist || Boolean(isMine || isOther || isLocked || f.winnerId);
+        const isBuzzedMe = f.buzzedPlayerId === state.playerId;
+        const buzzedOther = f.buzzedPlayerId && !isBuzzedMe ? players.find(p => p.id === f.buzzedPlayerId) : null;
+        const handPlayer = players.find(p => p.id === f.handPlayerId);
+        const hasHand = f.handPlayerId === state.playerId;
 
-        let btnClass = 'from-cyan-500 to-blue-700 border-cyan-200 shadow-[0_14px_0_#1e3a8a]';
-        let label = 'BUZZ !';
-        if (!isFinalist) { btnClass = 'from-slate-800 to-slate-900 border-slate-700 text-slate-400'; label = 'SPECTATEUR'; }
-        else if (isMine) { btnClass = 'from-amber-400 to-yellow-500 border-amber-100 text-slate-950 shadow-[0_8px_0_#b45309]'; label = 'À VOUS !'; }
-        else if (isOther) { btnClass = 'from-slate-700 to-slate-800 border-slate-600 text-slate-400'; label = 'ADVERSAIRE'; }
-        else if (isLocked) { btnClass = 'from-slate-800 to-slate-900 border-rose-500/40 text-rose-400'; label = 'PASSÉ'; }
+        const canBuzz = state.connectionStatus === 'connected'
+          && isFinalist
+          && f.running
+          && hasHand
+          && !f.buzzedPlayerId
+          && !f.timedOut
+          && !f.winnerId;
+
+        let btnClass = 'from-slate-800 to-slate-900 border-slate-700 text-slate-400';
+        let label = 'EN ATTENTE…';
+        let subLabel = '';
+
+        if (!isFinalist) {
+          label = 'SPECTATEUR';
+        } else if (f.winnerId) {
+          label = 'TERMINÉ';
+        } else if (f.timedOut) {
+          btnClass = 'from-slate-800 to-slate-900 border-rose-500/40 text-rose-400';
+          label = 'TEMPS ÉCOULÉ';
+        } else if (isBuzzedMe) {
+          btnClass = 'from-amber-400 to-yellow-500 border-amber-100 text-slate-950 shadow-[0_8px_0_#b45309]';
+          label = 'À VOUS !';
+          subLabel = 'DONNEZ VOTRE RÉPONSE';
+        } else if (buzzedOther) {
+          btnClass = 'from-slate-700 to-slate-800 border-slate-600 text-slate-300';
+          label = `${escapeHtml(buzzedOther.name.toUpperCase())}`;
+          subLabel = 'EST EN TRAIN DE RÉPONDRE';
+        } else if (canBuzz) {
+          btnClass = 'from-cyan-500 to-blue-700 border-cyan-200 text-white shadow-[0_14px_0_#1e3a8a]';
+          label = 'BUZZ !';
+          subLabel = `POUR ${f.currentPoints} PT${f.currentPoints > 1 ? 'S' : ''}`;
+        } else if (f.running && !hasHand) {
+          btnClass = 'from-slate-800 to-slate-900 border-slate-700 text-slate-400';
+          label = handPlayer ? `MAIN À ${escapeHtml(handPlayer.name.toUpperCase())}` : 'ADVERSAIRE';
+        } else if (!f.running) {
+          if (hasHand && f.currentPoints === 4 && f.stepRemainingMs === f.stepDurationMs) {
+            btnClass = 'from-cyan-950 to-slate-900 border-cyan-400/60 text-cyan-200';
+            label = 'VOUS COMMENCEZ !';
+            subLabel = 'PRÊT AU DÉCOMPTE';
+          } else {
+            label = 'EN ATTENTE…';
+          }
+        }
 
         return `
-          <div class="w-full text-center space-y-6">
+          <div class="w-full text-center space-y-5">
             <div class="text-sm font-black uppercase tracking-widest text-amber-300">Face-à-Face • Objectif 12 pts</div>
-            <div class="flex justify-center gap-2">
-              ${[4, 3, 2, 1].map(pt => `
-                <div class="w-12 h-12 rounded-2xl flex items-center justify-center text-2xl font-black border-2 ${f.currentPoints === pt ? 'bg-amber-400 border-amber-200 text-slate-950 scale-110' : 'bg-slate-900 border-slate-700 text-slate-500'}">
-                  ${pt}
-                </div>
-              `).join('')}
+            <div class="grid grid-cols-4 gap-2">
+              ${[4, 3, 2, 1].map(pt => {
+                const ownerId = getScheduledFafOwner(f, pt);
+                const owner = players.find(p => p.id === ownerId);
+                const isCurrent = f.currentPoints === pt && !f.timedOut;
+                return `
+                  <div class="flex flex-col items-center gap-1">
+                    <div class="w-full h-12 rounded-2xl flex items-center justify-center text-2xl font-black border-2 transition ${isCurrent ? 'bg-amber-400 border-amber-200 text-slate-950 scale-105' : 'bg-slate-900 border-slate-700 text-slate-500'}">
+                      ${pt}
+                    </div>
+                    <span class="text-[10px] font-bold truncate max-w-full ${isCurrent ? 'text-amber-300' : 'text-slate-400'}">
+                      ${owner ? escapeHtml(owner.name.slice(0, 7)) : '—'}
+                    </span>
+                  </div>
+                `;
+              }).join('')}
             </div>
             <div class="h-2.5 rounded-full bg-slate-800 overflow-hidden">
-              <div data-faf-progress class="h-full bg-gradient-to-r from-cyan-400 to-amber-400 transition-all duration-100" style="width: 100%"></div>
+              <div data-faf-progress class="h-full bg-gradient-to-r from-cyan-400 to-amber-400 transition-all duration-75" style="width: 100%"></div>
             </div>
-            <button id="btn-buzz-faf" ${disabled ? 'disabled' : ''}
-              class="buzzer-btn w-60 h-60 mx-auto rounded-full bg-gradient-to-b ${btnClass} border-4 flex items-center justify-center text-3xl font-black tracking-wide">
-              ${label}
+            <button id="btn-buzz-faf" ${!canBuzz ? 'disabled' : ''}
+              class="buzzer-btn w-64 h-64 mx-auto rounded-full bg-gradient-to-b ${btnClass} border-4 flex flex-col items-center justify-center px-4 text-center">
+              <span class="text-2xl sm:text-3xl font-black tracking-wide leading-tight">${label}</span>
+              ${subLabel ? `<span class="text-xs font-black uppercase tracking-wider mt-1.5 opacity-90">${subLabel}</span>` : ''}
             </button>
           </div>
         `;
