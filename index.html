@@ -1,0 +1,1597 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>QPUC Live — Animateur &amp; Buzzers</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800;900&display=swap" rel="stylesheet" />
+  <style>
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+    html, body {
+      font-family: 'Inter', sans-serif;
+      background: radial-gradient(circle at 50% 0%, #0f2956 0%, #061329 52%, #030914 100%);
+      color: #f8fafc;
+      min-height: 100vh;
+      overflow-x: hidden;
+      touch-action: manipulation;
+    }
+    .glass-panel {
+      background: rgba(10, 25, 52, 0.78);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border: 1px solid rgba(56, 189, 248, 0.22);
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+    }
+    .buzzer-btn {
+      transition: transform 0.08s ease, box-shadow 0.15s ease, filter 0.15s ease;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: manipulation;
+    }
+    .buzzer-btn:active:not(:disabled) {
+      transform: scale(0.95) translateY(4px);
+    }
+    @keyframes pulse-glow {
+      0%, 100% { box-shadow: 0 0 25px rgba(251, 191, 36, 0.45); }
+      50% { box-shadow: 0 0 55px rgba(251, 191, 36, 0.85); }
+    }
+    .winner-glow {
+      animation: pulse-glow 1.8s infinite;
+    }
+    @keyframes pop-in {
+      0% { transform: scale(0.92); opacity: 0; }
+      100% { transform: scale(1); opacity: 1; }
+    }
+    .pop-in {
+      animation: pop-in 0.22s ease-out forwards;
+    }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+  </style>
+</head>
+<body class="flex flex-col min-h-screen">
+  <!-- Conteneur principal -->
+  <div id="app" class="flex-1 flex flex-col"></div>
+
+  <!-- Conteneur Toasts -->
+  <div id="toast-container" class="fixed top-4 right-4 z-[60] flex flex-col gap-2 max-w-[90vw] sm:max-w-xs pointer-events-none"></div>
+
+  <!-- Conteneur Modale (QR Code / Victoire / Confirmation) -->
+  <div id="modal-container" class="fixed inset-0 z-50 hidden items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4"></div>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+    import {
+      getAuth,
+      signInAnonymously,
+      signInWithCustomToken
+    } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+    import {
+      getFirestore,
+      doc,
+      getDoc,
+      setDoc,
+      updateDoc,
+      onSnapshot,
+      runTransaction
+    } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+    // =========================================================================
+    // 1. CONFIGURATION FIREBASE & CONSTANTES
+    // =========================================================================
+    const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+    const firebaseConfig = typeof __firebase_config !== 'undefined'
+      ? JSON.parse(__firebase_config)
+      : {};
+
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth(app);
+    const db = getFirestore(app);
+
+    const SESSION_KEY = 'qpuc_live_session_v2';
+    const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; // 4 lettres lisibles sans ambiguïté (sans I ni O)
+
+    // État local de l'application
+    const state = {
+      view: 'loading',          // 'loading' | 'landing' | 'host' | 'player'
+      roomCode: '',
+      prefillCode: '',
+      playerId: null,
+      playerName: '',
+      room: null,
+      unsubRoom: null,
+      muted: false,
+      localTimerInterval: null,
+      lastBuzzEventId: null,
+      lastTickKey: null,
+      lastTimeoutKey: null,
+      lastWinnerId: null,
+      joinError: '',
+      isBusy: false,
+    };
+
+    let currentUser = null;
+
+    // =========================================================================
+    // 2. UTILITAIRES GÉNÉRAUX & AUDIO (WEB AUDIO API)
+    // =========================================================================
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+    }
+
+    function generateRoomCode() {
+      let code = '';
+      for (let i = 0; i < 4; i++) {
+        code += ROOM_ALPHABET[Math.floor(Math.random() * ROOM_ALPHABET.length)];
+      }
+      return code;
+    }
+
+    function generatePlayerId() {
+      return 'p_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
+    }
+
+    function getJoinUrl(code) {
+      return `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(code)}`;
+    }
+
+    function getRoomDocRef(code) {
+      return doc(db, 'artifacts', appId, 'public', 'data', 'qpuc_rooms', code);
+    }
+
+    function saveSession(data) {
+      try {
+        sessionStorage.setItem(SESSION_KEY, JSON.stringify(data));
+      } catch (e) { /* Ignore si sessionStorage bloqué */ }
+    }
+
+    function loadSession() {
+      try {
+        const raw = sessionStorage.getItem(SESSION_KEY);
+        return raw ? JSON.parse(raw) : null;
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function clearSession() {
+      try {
+        sessionStorage.removeItem(SESSION_KEY);
+      } catch (e) { /* Ignore */ }
+    }
+
+    function vibrate(pattern = 60) {
+      try {
+        if (navigator.vibrate) navigator.vibrate(pattern);
+      } catch (e) { /* Ignore */ }
+    }
+
+    // Moteur audio synthétique (Web Audio API, aucune URL externe)
+    let audioCtx = null;
+    function getAudioCtx() {
+      if (!audioCtx) {
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        if (AudioContextClass) audioCtx = new AudioContextClass();
+      }
+      if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+      return audioCtx;
+    }
+
+    function playTone(freq, duration = 0.14, type = 'sine', volume = 0.16, delay = 0) {
+      if (state.muted) return;
+      const ctx = getAudioCtx();
+      if (!ctx) return;
+      try {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, ctx.currentTime + delay);
+        gain.gain.setValueAtTime(0.0001, ctx.currentTime + delay);
+        gain.gain.exponentialRampToValueAtTime(volume, ctx.currentTime + delay + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + delay + duration);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(ctx.currentTime + delay);
+        osc.stop(ctx.currentTime + delay + duration + 0.02);
+      } catch (e) { /* Ignore */ }
+    }
+
+    const sfx = {
+      buzz() { playTone(620, 0.12, 'sawtooth', 0.18, 0); playTone(880, 0.18, 'triangle', 0.2, 0.06); },
+      correct() { playTone(523.25, 0.12, 'triangle', 0.18, 0); playTone(659.25, 0.14, 'triangle', 0.18, 0.09); playTone(783.99, 0.26, 'triangle', 0.22, 0.18); },
+      wrong() { playTone(220, 0.2, 'sawtooth', 0.16, 0); playTone(164.81, 0.32, 'sawtooth', 0.18, 0.12); },
+      tick() { playTone(740, 0.05, 'sine', 0.09, 0); },
+      step() { playTone(500, 0.09, 'triangle', 0.13, 0); },
+      timeout() { playTone(320, 0.25, 'square', 0.16, 0); playTone(220, 0.45, 'square', 0.16, 0.22); },
+      victory() {
+        playTone(523.25, 0.15, 'triangle', 0.2, 0);
+        playTone(659.25, 0.15, 'triangle', 0.2, 0.12);
+        playTone(783.99, 0.15, 'triangle', 0.2, 0.24);
+        playTone(1046.5, 0.45, 'triangle', 0.25, 0.36);
+      }
+    };
+
+    // Notifications Toast
+    function showToast(message, type = 'info') {
+      const container = document.getElementById('toast-container');
+      if (!container) return;
+      const colors = {
+        info: 'bg-slate-900/95 border-cyan-400/50 text-cyan-100',
+        success: 'bg-emerald-950/95 border-emerald-400/60 text-emerald-100',
+        warn: 'bg-amber-950/95 border-amber-400/60 text-amber-100',
+        error: 'bg-rose-950/95 border-rose-400/60 text-rose-100'
+      };
+      const toast = document.createElement('div');
+      toast.className = `pop-in px-4 py-3 rounded-2xl border shadow-xl text-sm font-bold ${colors[type] || colors.info}`;
+      toast.textContent = message;
+      container.appendChild(toast);
+      setTimeout(() => {
+        toast.style.transition = 'opacity 0.25s ease';
+        toast.style.opacity = '0';
+        setTimeout(() => toast.remove(), 260);
+      }, 2800);
+    }
+
+    // Copie compatible iFrame (execCommand)
+    function copyTextToClipboard(text) {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      try {
+        const ok = document.execCommand('copy');
+        if (ok) showToast('Lien copié !', 'success');
+        else showToast('Copiez le lien manuellement.', 'warn');
+      } catch (e) {
+        showToast('Impossible de copier automatiquement.', 'warn');
+      }
+      textarea.remove();
+    }
+
+    // =========================================================================
+    // 3. MODALES (QR CODE & VICTOIRE)
+    // =========================================================================
+    function closeModal() {
+      const modal = document.getElementById('modal-container');
+      if (!modal) return;
+      modal.classList.add('hidden');
+      modal.classList.remove('flex');
+      modal.innerHTML = '';
+    }
+
+    function openQrModal(code) {
+      const modal = document.getElementById('modal-container');
+      if (!modal || !code) return;
+      const joinUrl = getJoinUrl(code);
+      modal.innerHTML = `
+        <div class="pop-in glass-panel rounded-3xl p-6 sm:p-8 w-full max-w-sm border border-cyan-400/40 text-center">
+          <div class="text-xs font-black uppercase tracking-widest text-cyan-300 mb-1">QR Code du salon</div>
+          <div class="text-4xl font-black tracking-[0.28em] text-amber-300 mb-4">${escapeHtml(code)}</div>
+          <div class="bg-white p-4 rounded-2xl inline-flex items-center justify-center shadow-2xl mb-4 mx-auto">
+            <div id="modal-qr-target" class="flex items-center justify-center"></div>
+          </div>
+          <p class="text-[11px] text-slate-300 break-all mb-5 bg-slate-950/70 border border-slate-700/70 rounded-xl px-3 py-2">${escapeHtml(joinUrl)}</p>
+          <div class="flex gap-3">
+            <button id="qr-copy-btn" class="flex-1 py-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black transition">Copier le lien</button>
+            <button id="qr-close-btn" class="flex-1 py-3 rounded-xl bg-slate-700/80 hover:bg-slate-600 text-white font-bold transition">Fermer</button>
+          </div>
+        </div>
+      `;
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+
+      const qrTarget = document.getElementById('modal-qr-target');
+      if (qrTarget && typeof QRCode !== 'undefined') {
+        new QRCode(qrTarget, {
+          text: joinUrl,
+          width: 210,
+          height: 210,
+          colorDark: '#030914',
+          colorLight: '#ffffff',
+          correctLevel: QRCode.CorrectLevel.H
+        });
+      }
+      document.getElementById('qr-copy-btn').onclick = () => copyTextToClipboard(joinUrl);
+      document.getElementById('qr-close-btn').onclick = closeModal;
+    }
+
+    function openVictoryModal(winnerName, score) {
+      const modal = document.getElementById('modal-container');
+      if (!modal) return;
+      modal.innerHTML = `
+        <div class="pop-in winner-glow glass-panel rounded-3xl p-8 w-full max-w-md border-2 border-amber-400 text-center">
+          <div class="text-6xl mb-3">🏆</div>
+          <div class="text-xs font-black uppercase tracking-widest text-amber-300 mb-2">Champion de la partie !</div>
+          <div class="text-4xl sm:text-5xl font-black text-white mb-2">${escapeHtml(winnerName)}</div>
+          <div class="text-xl font-bold text-cyan-300 mb-6">${score} points en Face-à-Face</div>
+          <button id="victory-close-btn" class="w-full py-3.5 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-lg transition">
+            Continuer
+          </button>
+        </div>
+      `;
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+      document.getElementById('victory-close-btn').onclick = closeModal;
+    }
+
+    function renderInlineQrCode(code) {
+      const target = document.getElementById('inline-qr-target');
+      if (!target || !code || typeof QRCode === 'undefined') return;
+      target.innerHTML = '';
+      new QRCode(target, {
+        text: getJoinUrl(code),
+        width: 176,
+        height: 176,
+        colorDark: '#030914',
+        colorLight: '#ffffff',
+        correctLevel: QRCode.CorrectLevel.H
+      });
+    }
+
+    // =========================================================================
+    // 4. GESTION DES SALLES & FIRESTORE
+    // =========================================================================
+    function createInitialRoomData(code, hostUid) {
+      return {
+        code,
+        hostUid,
+        createdAt: Date.now(),
+        round: '9pg', // '9pg' | '4als' | 'faf'
+        players: [],  // [{ id, name, score9pg, best4als, scoreFaf, joinedAt }]
+        ninePG: {
+          questionValue: 1,
+          activeBuzzerId: null,
+          buzzEventId: 0,
+          lockedOutIds: []
+        },
+        fourALS: {
+          activePlayerId: null,
+          currentStreak: 0,
+          durationMs: 40000,
+          remainingMs: 40000,
+          running: false,
+          endTimeMs: null
+        },
+        faf: {
+          finalistIds: [],        // [id1, id2]
+          currentPoints: 4,       // 4 -> 3 -> 2 -> 1
+          running: false,         // décompte en cours
+          stepEndTimeMs: null,    // timestamp de fin du palier en cours
+          stepDurationMs: 4000,   // 4s par palier (4->3->2->1)
+          activePlayerId: null,   // joueur ayant la main
+          buzzEventId: 0,
+          lockedOutIds: [],       // joueur s'étant déjà trompé sur la question
+          winnerId: null
+        }
+      };
+    }
+
+    function subscribeRoom(code) {
+      if (state.unsubRoom) {
+        state.unsubRoom();
+        state.unsubRoom = null;
+      }
+      state.unsubRoom = onSnapshot(
+        getRoomDocRef(code),
+        (snap) => {
+          if (!snap.exists()) {
+            showToast('La salle a été fermée.', 'warn');
+            leaveToLanding();
+            return;
+          }
+          const data = snap.data();
+          handleRoomSideEffects(data);
+          state.room = data;
+          render();
+        },
+        (err) => {
+          console.error('Erreur snapshot Firestore:', err);
+          showToast('Erreur de synchronisation en direct.', 'error');
+        }
+      );
+    }
+
+    function handleRoomSideEffects(room) {
+      // Son de buzz (9PG ou Face-à-Face)
+      if (room.round === '9pg' && room.ninePG?.activeBuzzerId && room.ninePG.buzzEventId !== state.lastBuzzEventId) {
+        state.lastBuzzEventId = room.ninePG.buzzEventId;
+        sfx.buzz();
+        if (state.view === 'player' && room.ninePG.activeBuzzerId === state.playerId) {
+          vibrate([80, 40, 80]);
+        }
+      }
+      if (room.round === 'faf' && room.faf?.activePlayerId && room.faf.buzzEventId !== state.lastBuzzEventId) {
+        state.lastBuzzEventId = room.faf.buzzEventId;
+        sfx.buzz();
+        if (state.view === 'player' && room.faf.activePlayerId === state.playerId) {
+          vibrate([80, 40, 80]);
+        }
+      }
+      // Victoire en Face-à-Face
+      if (room.round === 'faf' && room.faf?.winnerId && room.faf.winnerId !== state.lastWinnerId) {
+        state.lastWinnerId = room.faf.winnerId;
+        const winner = (room.players || []).find(p => p.id === room.faf.winnerId);
+        if (winner) {
+          sfx.victory();
+          openVictoryModal(winner.name, winner.scoreFaf || 0);
+        }
+      }
+      if (!room.faf?.winnerId) {
+        state.lastWinnerId = null;
+      }
+    }
+
+    async function createRoom() {
+      if (!currentUser || state.isBusy) return;
+      state.isBusy = true;
+      render();
+      try {
+        let code = generateRoomCode();
+        // Vérifie l'unicité du code (max 5 essais)
+        for (let i = 0; i < 5; i++) {
+          const existing = await getDoc(getRoomDocRef(code));
+          if (!existing.exists()) break;
+          code = generateRoomCode();
+        }
+        const roomData = createInitialRoomData(code, currentUser.uid);
+        await setDoc(getRoomDocRef(code), roomData);
+
+        state.roomCode = code;
+        state.view = 'host';
+        state.room = roomData;
+        saveSession({ role: 'host', roomCode: code });
+        subscribeRoom(code);
+        showToast(`Salle ${code} créée !`, 'success');
+        openQrModal(code);
+      } catch (err) {
+        console.error('Erreur createRoom:', err);
+        showToast('Impossible de créer la salle.', 'error');
+      } finally {
+        state.isBusy = false;
+        render();
+      }
+    }
+
+    async function joinRoom(rawCode, rawName) {
+      if (!currentUser || state.isBusy) return;
+      const code = String(rawCode || '').trim().toUpperCase().slice(0, 4);
+      const name = String(rawName || '').trim().slice(0, 20);
+      if (code.length !== 4) {
+        state.joinError = 'Veuillez saisir un code de 4 lettres.';
+        render();
+        return;
+      }
+      if (!name) {
+        state.joinError = 'Veuillez entrer votre prénom.';
+        render();
+        return;
+      }
+      state.isBusy = true;
+      state.joinError = '';
+      render();
+      try {
+        const ref = getRoomDocRef(code);
+        const playerId = generatePlayerId();
+
+        await runTransaction(db, async (tx) => {
+          const snap = await tx.get(ref);
+          if (!snap.exists()) {
+            throw new Error('ROOM_NOT_FOUND');
+          }
+          const data = snap.data();
+          const players = Array.isArray(data.players) ? [...data.players] : [];
+          if (players.length >= 4) {
+            throw new Error('ROOM_FULL');
+          }
+          players.push({
+            id: playerId,
+            name,
+            score9pg: 0,
+            best4als: 0,
+            scoreFaf: 0,
+            joinedAt: Date.now()
+          });
+          tx.update(ref, { players });
+        });
+
+        state.roomCode = code;
+        state.playerId = playerId;
+        state.playerName = name;
+        state.view = 'player';
+        saveSession({ role: 'player', roomCode: code, playerId, playerName: name });
+        subscribeRoom(code);
+        showToast(`Connecté en tant que ${name} !`, 'success');
+      } catch (err) {
+        console.error('Erreur joinRoom:', err);
+        if (err.message === 'ROOM_NOT_FOUND') {
+          state.joinError = `Aucune salle trouvée avec le code ${code}.`;
+        } else if (err.message === 'ROOM_FULL') {
+          state.joinError = 'Cette salle est déjà complète (4 joueurs max).';
+        } else {
+          state.joinError = 'Erreur lors de la connexion à la salle.';
+        }
+      } finally {
+        state.isBusy = false;
+        render();
+      }
+    }
+
+    function leaveToLanding() {
+      if (state.unsubRoom) {
+        state.unsubRoom();
+        state.unsubRoom = null;
+      }
+      clearSession();
+      closeModal();
+      state.roomCode = '';
+      state.playerId = null;
+      state.playerName = '';
+      state.room = null;
+      state.view = 'landing';
+      render();
+    }
+
+    // =========================================================================
+    // 5. ACTIONS DE JEU (TRANSACTIONS ATOMIQUES & MISES À JOUR)
+    // =========================================================================
+    async function switchRound(round) {
+      if (!currentUser || !state.roomCode) return;
+      try {
+        await updateDoc(getRoomDocRef(state.roomCode), {
+          round,
+          'fourALS.running': false,
+          'fourALS.endTimeMs': null,
+          'faf.running': false,
+          'faf.stepEndTimeMs': null
+        });
+      } catch (e) {
+        showToast('Erreur changement de manche.', 'error');
+      }
+    }
+
+    // --- 9 POINTS GAGNANTS ---
+    async function buzz9PG() {
+      if (!currentUser || !state.roomCode || !state.playerId) return;
+      const ref = getRoomDocRef(state.roomCode);
+      try {
+        await runTransaction(db, async (tx) => {
+          const snap = await tx.get(ref);
+          if (!snap.exists()) return;
+          const data = snap.data();
+          if (data.round !== '9pg') return;
+          const locked = data.ninePG?.lockedOutIds || [];
+          if (data.ninePG?.activeBuzzerId) return; // Déjà buzzé
+          if (locked.includes(state.playerId)) return; // Bloqué pour cette question
+          tx.update(ref, {
+            'ninePG.activeBuzzerId': state.playerId,
+            'ninePG.buzzEventId': Date.now()
+          });
+        });
+      } catch (e) {
+        console.error('Erreur buzz9PG:', e);
+      }
+    }
+
+    async function setQuestionValue9PG(val) {
+      if (!currentUser || !state.roomCode) return;
+      await updateDoc(getRoomDocRef(state.roomCode), { 'ninePG.questionValue': val });
+    }
+
+    async function judge9PG(isCorrect) {
+      if (!currentUser || !state.roomCode || !state.room) return;
+      const ref = getRoomDocRef(state.roomCode);
+      try {
+        await runTransaction(db, async (tx) => {
+          const snap = await tx.get(ref);
+          if (!snap.exists()) return;
+          const data = snap.data();
+          const activeId = data.ninePG?.activeBuzzerId;
+          if (!activeId) return;
+
+          if (isCorrect) {
+            const pts = data.ninePG?.questionValue || 1;
+            const players = (data.players || []).map(p =>
+              p.id === activeId ? { ...p, score9pg: (p.score9pg || 0) + pts } : p
+            );
+            tx.update(ref, {
+              players,
+              'ninePG.activeBuzzerId': null,
+              'ninePG.lockedOutIds': []
+            });
+          } else {
+            const locked = new Set(data.ninePG?.lockedOutIds || []);
+            locked.add(activeId);
+            tx.update(ref, {
+              'ninePG.activeBuzzerId': null,
+              'ninePG.lockedOutIds': Array.from(locked)
+            });
+          }
+        });
+        if (isCorrect) sfx.correct();
+        else sfx.wrong();
+      } catch (e) {
+        showToast('Erreur validation 9PG.', 'error');
+      }
+    }
+
+    async function nextQuestion9PG() {
+      if (!currentUser || !state.roomCode) return;
+      await updateDoc(getRoomDocRef(state.roomCode), {
+        'ninePG.activeBuzzerId': null,
+        'ninePG.lockedOutIds': []
+      });
+    }
+
+    async function resetScores9PG() {
+      if (!currentUser || !state.roomCode || !state.room) return;
+      const players = (state.room.players || []).map(p => ({ ...p, score9pg: 0 }));
+      await updateDoc(getRoomDocRef(state.roomCode), {
+        players,
+        'ninePG.activeBuzzerId': null,
+        'ninePG.lockedOutIds': []
+      });
+      showToast('Scores 9PG réinitialisés.', 'info');
+    }
+
+    // --- 4 À LA SUITE ---
+    async function selectPlayer4ALS(playerId) {
+      if (!currentUser || !state.roomCode) return;
+      await updateDoc(getRoomDocRef(state.roomCode), {
+        'fourALS.activePlayerId': playerId,
+        'fourALS.currentStreak': 0,
+        'fourALS.remainingMs': 40000,
+        'fourALS.running': false,
+        'fourALS.endTimeMs': null
+      });
+    }
+
+    async function toggleTimer4ALS() {
+      if (!currentUser || !state.roomCode || !state.room) return;
+      const f = state.room.fourALS;
+      if (f.running) {
+        const rem = Math.max(0, (f.endTimeMs || Date.now()) - Date.now());
+        await updateDoc(getRoomDocRef(state.roomCode), {
+          'fourALS.running': false,
+          'fourALS.remainingMs': rem,
+          'fourALS.endTimeMs': null
+        });
+      } else {
+        const rem = f.remainingMs > 0 ? f.remainingMs : 40000;
+        await updateDoc(getRoomDocRef(state.roomCode), {
+          'fourALS.running': true,
+          'fourALS.endTimeMs': Date.now() + rem
+        });
+      }
+    }
+
+    async function resetTimer4ALS() {
+      if (!currentUser || !state.roomCode) return;
+      await updateDoc(getRoomDocRef(state.roomCode), {
+        'fourALS.running': false,
+        'fourALS.remainingMs': 40000,
+        'fourALS.endTimeMs': null,
+        'fourALS.currentStreak': 0
+      });
+    }
+
+    async function judge4ALS(isCorrect) {
+      if (!currentUser || !state.roomCode || !state.room) return;
+      const activeId = state.room.fourALS?.activePlayerId;
+      if (!activeId) return;
+      const ref = getRoomDocRef(state.roomCode);
+      try {
+        await runTransaction(db, async (tx) => {
+          const snap = await tx.get(ref);
+          if (!snap.exists()) return;
+          const data = snap.data();
+          const current = data.fourALS?.currentStreak || 0;
+          if (isCorrect) {
+            const next = Math.min(4, current + 1);
+            const players = (data.players || []).map(p =>
+              p.id === activeId ? { ...p, best4als: Math.max(p.best4als || 0, next) } : p
+            );
+            tx.update(ref, {
+              players,
+              'fourALS.currentStreak': next
+            });
+          } else {
+            tx.update(ref, {
+              'fourALS.currentStreak': 0
+            });
+          }
+        });
+        if (isCorrect) sfx.correct();
+        else sfx.wrong();
+      } catch (e) {
+        showToast('Erreur 4 à la suite.', 'error');
+      }
+    }
+
+    // --- FACE-À-FACE / JEU DÉCISIF ---
+    async function toggleFinalist(playerId) {
+      if (!currentUser || !state.roomCode || !state.room) return;
+      const current = new Set(state.room.faf?.finalistIds || []);
+      if (current.has(playerId)) {
+        current.delete(playerId);
+      } else {
+        if (current.size >= 2) {
+          showToast('2 finalistes maximum ! Désélectionnez-en un.', 'warn');
+          return;
+        }
+        current.add(playerId);
+      }
+      await updateDoc(getRoomDocRef(state.roomCode), {
+        'faf.finalistIds': Array.from(current),
+        'faf.activePlayerId': null,
+        'faf.lockedOutIds': [],
+        'faf.running': false,
+        'faf.stepEndTimeMs': null,
+        'faf.currentPoints': 4,
+        'faf.winnerId': null
+      });
+    }
+
+    async function startOrResumeFafCountdown() {
+      if (!currentUser || !state.roomCode || !state.room) return;
+      const f = state.room.faf;
+      if ((f.finalistIds || []).length < 2) {
+        showToast('Sélectionnez d’abord 2 finalistes.', 'warn');
+        return;
+      }
+      if (f.running) {
+        await updateDoc(getRoomDocRef(state.roomCode), {
+          'faf.running': false,
+          'faf.stepEndTimeMs': null
+        });
+      } else {
+        await updateDoc(getRoomDocRef(state.roomCode), {
+          'faf.running': true,
+          'faf.activePlayerId': null,
+          'faf.stepEndTimeMs': Date.now() + (f.stepDurationMs || 4000)
+        });
+      }
+    }
+
+    async function nextQuestionFaf() {
+      if (!currentUser || !state.roomCode) return;
+      await updateDoc(getRoomDocRef(state.roomCode), {
+        'faf.currentPoints': 4,
+        'faf.running': false,
+        'faf.stepEndTimeMs': null,
+        'faf.activePlayerId': null,
+        'faf.lockedOutIds': []
+      });
+    }
+
+    async function resetScoresFaf() {
+      if (!currentUser || !state.roomCode || !state.room) return;
+      const players = (state.room.players || []).map(p => ({ ...p, scoreFaf: 0 }));
+      await updateDoc(getRoomDocRef(state.roomCode), {
+        players,
+        'faf.currentPoints': 4,
+        'faf.running': false,
+        'faf.stepEndTimeMs': null,
+        'faf.activePlayerId': null,
+        'faf.lockedOutIds': [],
+        'faf.winnerId': null
+      });
+      showToast('Scores Face-à-Face réinitialisés.', 'info');
+    }
+
+    async function buzzFaf() {
+      if (!currentUser || !state.roomCode || !state.playerId) return;
+      const ref = getRoomDocRef(state.roomCode);
+      try {
+        await runTransaction(db, async (tx) => {
+          const snap = await tx.get(ref);
+          if (!snap.exists()) return;
+          const data = snap.data();
+          if (data.round !== 'faf') return;
+          const f = data.faf;
+          if (!(f.finalistIds || []).includes(state.playerId)) return;
+          if (f.activePlayerId) return;
+          if ((f.lockedOutIds || []).includes(state.playerId)) return;
+          if (f.winnerId) return;
+          tx.update(ref, {
+            'faf.activePlayerId': state.playerId,
+            'faf.running': false,
+            'faf.stepEndTimeMs': null,
+            'faf.buzzEventId': Date.now()
+          });
+        });
+      } catch (e) {
+        console.error('Erreur buzzFaf:', e);
+      }
+    }
+
+    async function judgeFaf(isCorrect) {
+      if (!currentUser || !state.roomCode || !state.room) return;
+      const ref = getRoomDocRef(state.roomCode);
+      try {
+        await runTransaction(db, async (tx) => {
+          const snap = await tx.get(ref);
+          if (!snap.exists()) return;
+          const data = snap.data();
+          const f = data.faf;
+          const activeId = f.activePlayerId;
+          if (!activeId) return;
+
+          if (isCorrect) {
+            const pts = f.currentPoints || 1;
+            let winnerId = null;
+            const players = (data.players || []).map(p => {
+              if (p.id === activeId) {
+                const newScore = (p.scoreFaf || 0) + pts;
+                if (newScore >= 12) winnerId = p.id;
+                return { ...p, scoreFaf: newScore };
+              }
+              return p;
+            });
+            tx.update(ref, {
+              players,
+              'faf.currentPoints': 4,
+              'faf.running': false,
+              'faf.stepEndTimeMs': null,
+              'faf.activePlayerId': null,
+              'faf.lockedOutIds': [],
+              'faf.winnerId': winnerId
+            });
+          } else {
+            const locked = new Set(f.lockedOutIds || []);
+            locked.add(activeId);
+            const otherId = (f.finalistIds || []).find(id => id !== activeId && !locked.has(id)) || null;
+            tx.update(ref, {
+              'faf.activePlayerId': otherId,
+              'faf.lockedOutIds': Array.from(locked),
+              'faf.running': false,
+              'faf.stepEndTimeMs': null
+            });
+          }
+        });
+        if (isCorrect) sfx.correct();
+        else sfx.wrong();
+      } catch (e) {
+        showToast('Erreur validation Face-à-Face.', 'error');
+      }
+    }
+
+    // =========================================================================
+    // 6. BOUCLE DE TIMERS LOCAUX (SYNCHRONISÉS SUR LES TIMESTAMPS FIRESTORE)
+    // =========================================================================
+    function startLocalTimerLoop() {
+      if (state.localTimerInterval) clearInterval(state.localTimerInterval);
+      state.localTimerInterval = setInterval(() => {
+        const room = state.room;
+        if (!room) return;
+
+        // 1) Chrono 4 à la suite
+        if (room.round === '4als') {
+          const f = room.fourALS;
+          const remMs = f.running && f.endTimeMs
+            ? Math.max(0, f.endTimeMs - Date.now())
+            : (f.remainingMs || 0);
+          const sec = Math.ceil(remMs / 1000);
+          document.querySelectorAll('[data-timer-4als]').forEach(el => {
+            el.textContent = `${sec}s`;
+          });
+          if (f.running && sec <= 5 && sec > 0) {
+            const key = `4als_${sec}`;
+            if (state.lastTickKey !== key) {
+              state.lastTickKey = key;
+              sfx.tick();
+            }
+          }
+          if (f.running && remMs <= 0) {
+            const key = `4als_done_${f.endTimeMs}`;
+            if (state.lastTimeoutKey !== key) {
+              state.lastTimeoutKey = key;
+              sfx.timeout();
+              if (state.view === 'host') {
+                updateDoc(getRoomDocRef(state.roomCode), {
+                  'fourALS.running': false,
+                  'fourALS.remainingMs': 0,
+                  'fourALS.endTimeMs': null
+                }).catch(() => {});
+              }
+            }
+          }
+        }
+
+        // 2) Décompte par paliers 4 -> 3 -> 2 -> 1 (Face-à-Face)
+        if (room.round === 'faf') {
+          const f = room.faf;
+          if (f.running && f.stepEndTimeMs && state.view === 'host') {
+            if (Date.now() >= f.stepEndTimeMs) {
+              const nextPts = (f.currentPoints || 4) - 1;
+              if (nextPts >= 1) {
+                sfx.step();
+                updateDoc(getRoomDocRef(state.roomCode), {
+                  'faf.currentPoints': nextPts,
+                  'faf.stepEndTimeMs': Date.now() + (f.stepDurationMs || 4000)
+                }).catch(() => {});
+              } else {
+                sfx.timeout();
+                updateDoc(getRoomDocRef(state.roomCode), {
+                  'faf.running': false,
+                  'faf.stepEndTimeMs': null
+                }).catch(() => {});
+              }
+            }
+          }
+          // Barre de progression du palier
+          const pct = (f.running && f.stepEndTimeMs)
+            ? Math.max(0, Math.min(100, ((f.stepEndTimeMs - Date.now()) / (f.stepDurationMs || 4000)) * 100))
+            : 100;
+          document.querySelectorAll('[data-faf-progress]').forEach(el => {
+            el.style.width = `${pct}%`;
+          });
+        }
+      }, 100);
+    }
+
+    // =========================================================================
+    // 7. RENDU DES VUES (ACCUEIL, ANIMATEUR, JOUEUR)
+    // =========================================================================
+    function render() {
+      const root = document.getElementById('app');
+      if (!root) return;
+
+      if (state.view === 'loading') {
+        root.innerHTML = `
+          <div class="flex-1 flex items-center justify-center p-6">
+            <div class="glass-panel rounded-3xl px-8 py-6 text-center">
+              <div class="w-10 h-10 border-4 border-amber-400 border-t-transparent rounded-full animate-spin mx-auto mb-3"></div>
+              <p class="text-sm font-bold text-slate-300">Connexion à QPUC Live…</p>
+            </div>
+          </div>
+        `;
+        return;
+      }
+
+      if (state.view === 'landing') {
+        root.innerHTML = renderLanding();
+        bindLandingEvents();
+        return;
+      }
+
+      if (state.view === 'host' && state.room) {
+        root.innerHTML = renderHost(state.room);
+        bindHostEvents();
+        return;
+      }
+
+      if (state.view === 'player' && state.room) {
+        root.innerHTML = renderPlayer(state.room);
+        bindPlayerEvents();
+      }
+    }
+
+    function renderLanding() {
+      return `
+        <div class="flex-1 flex items-center justify-center p-4 sm:p-6">
+          <div class="w-full max-w-4xl space-y-6">
+            <div class="text-center">
+              <div class="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-amber-400/15 border border-amber-400/40 text-amber-300 text-xs font-black uppercase tracking-widest mb-4">
+                Plateau TV • Temps réel
+              </div>
+              <h1 class="text-4xl sm:text-6xl font-black tracking-tight text-white">
+                QPUC <span class="text-transparent bg-clip-text bg-gradient-to-r from-amber-300 to-yellow-500">Live</span>
+              </h1>
+              <p class="text-slate-300 mt-2 text-sm sm:text-base max-w-xl mx-auto">
+                Animez vos soirées <strong>Questions pour un Champion</strong> en IRL avec les smartphones en guise de buzzers.
+              </p>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-5">
+              <!-- Carte Animateur -->
+              <div class="glass-panel rounded-3xl p-6 sm:p-8 flex flex-col justify-between border border-cyan-400/30">
+                <div>
+                  <div class="w-12 h-12 rounded-2xl bg-cyan-500/20 border border-cyan-400/40 flex items-center justify-center text-2xl mb-4">🎙️</div>
+                  <h2 class="text-2xl font-black text-white mb-2">Animateur</h2>
+                  <p class="text-slate-300 text-sm mb-6">
+                    Créez un salon, projetez le QR code et pilotez les 3 manches : 9 points gagnants, 4 à la suite et Face-à-Face.
+                  </p>
+                </div>
+                <button id="btn-create-room" ${state.isBusy ? 'disabled' : ''}
+                  class="w-full py-4 rounded-2xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 disabled:opacity-50 text-white font-black text-lg shadow-lg transition">
+                  ${state.isBusy ? 'Création…' : 'Créer une partie (Animateur)'}
+                </button>
+              </div>
+
+              <!-- Carte Joueur -->
+              <div class="glass-panel rounded-3xl p-6 sm:p-8 border border-amber-400/30">
+                <div class="w-12 h-12 rounded-2xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center text-2xl mb-4">📱</div>
+                <h2 class="text-2xl font-black text-white mb-2">Joueur</h2>
+                <p class="text-slate-300 text-sm mb-4">
+                  Entrez le code affiché sur l'écran principal et votre prénom pour buzzer.
+                </p>
+                <div class="space-y-3">
+                  <div>
+                    <label class="block text-xs font-bold uppercase tracking-wider text-slate-400 mb-1">Code de la salle</label>
+                    <input id="join-code" type="text" maxlength="4" placeholder="ABCD" value="${escapeHtml(state.prefillCode || '')}"
+                      class="w-full px-4 py-3 rounded-xl bg-slate-950/80 border border-slate-700 focus:border-amber-400 text-white text-center text-2xl font-black tracking-[0.25em] uppercase focus:outline-none" />
+                  </div>
+                  <div>
+                    <label class="block text-xs font-bold uppercase tracking-wider text-slate-400 mb-1">Votre prénom</label>
+                    <input id="join-name" type="text" maxlength="20" placeholder="Ex : Lucas"
+                      class="w-full px-4 py-3 rounded-xl bg-slate-950/80 border border-slate-700 focus:border-amber-400 text-white text-lg font-bold focus:outline-none" />
+                  </div>
+                  ${state.joinError ? `<p class="text-xs font-bold text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-xl px-3 py-2">${escapeHtml(state.joinError)}</p>` : ''}
+                  <button id="btn-join-room" ${state.isBusy ? 'disabled' : ''}
+                    class="w-full py-4 rounded-2xl bg-gradient-to-r from-amber-400 to-orange-500 hover:from-amber-300 hover:to-orange-400 disabled:opacity-50 text-slate-950 font-black text-lg shadow-lg transition">
+                    ${state.isBusy ? 'Connexion…' : 'Rejoindre (Joueur)'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function bindLandingEvents() {
+      const createBtn = document.getElementById('btn-create-room');
+      if (createBtn) createBtn.onclick = createRoom;
+
+      const codeInput = document.getElementById('join-code');
+      const nameInput = document.getElementById('join-name');
+      const joinBtn = document.getElementById('btn-join-room');
+
+      if (codeInput) {
+        codeInput.addEventListener('input', () => {
+          codeInput.value = codeInput.value.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
+        });
+      }
+      if (joinBtn) {
+        joinBtn.onclick = () => joinRoom(codeInput.value, nameInput.value);
+      }
+      if (nameInput) {
+        nameInput.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') joinRoom(codeInput.value, nameInput.value);
+        });
+        if (state.prefillCode) {
+          setTimeout(() => {
+            nameInput.focus();
+            nameInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          }, 80);
+        }
+      }
+    }
+
+    function renderHost(room) {
+      const players = room.players || [];
+      return `
+        <header class="sticky top-0 z-30 glass-panel border-b border-cyan-400/20 px-4 py-3">
+          <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-center gap-3">
+              <div class="px-3 py-1.5 rounded-xl bg-amber-400/15 border border-amber-400/40 text-amber-300 font-black tracking-[0.2em] text-lg">
+                ${escapeHtml(room.code)}
+              </div>
+              <div class="hidden sm:block">
+                <div class="text-xs font-black uppercase tracking-widest text-cyan-300">Mode Animateur</div>
+                <div class="text-xs text-slate-400">${players.length}/4 joueur(s) connecté(s)</div>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-1.5 bg-slate-950/60 p-1 rounded-2xl border border-slate-700/60 overflow-x-auto no-scrollbar">
+              ${[
+                { id: '9pg', label: '9 pts gagnants' },
+                { id: '4als', label: '4 à la suite' },
+                { id: 'faf', label: 'Face-à-Face' }
+              ].map(tab => `
+                <button data-switch-round="${tab.id}"
+                  class="px-3 py-2 rounded-xl text-xs sm:text-sm font-black whitespace-nowrap transition ${room.round === tab.id ? 'bg-cyan-500 text-slate-950 shadow' : 'text-slate-300 hover:bg-slate-800'}">
+                  ${tab.label}
+                </button>
+              `).join('')}
+            </div>
+
+            <div class="flex items-center gap-2">
+              <button id="btn-show-qr" class="px-3 py-2 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-sm font-black shadow transition">
+                QR Code
+              </button>
+              <button id="btn-toggle-mute" class="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-sm font-bold text-slate-200 border border-slate-600/50 transition">
+                ${state.muted ? '🔇' : '🔊'}
+              </button>
+              <button id="btn-leave-host" class="px-3 py-2 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30 text-sm font-bold transition">
+                Quitter
+              </button>
+            </div>
+          </div>
+        </header>
+
+        <main class="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 space-y-6">
+          ${players.length === 0 ? `
+            <div class="glass-panel rounded-3xl p-8 text-center">
+              <p class="text-xl font-black text-cyan-200 mb-1">Scannez pour rejoindre la partie</p>
+              <p class="text-sm text-slate-400 mb-5">Code : <strong class="text-amber-300 tracking-widest text-base">${escapeHtml(room.code)}</strong></p>
+              <div class="bg-white p-4 rounded-2xl inline-flex items-center justify-center shadow-2xl mb-4">
+                <div id="inline-qr-target"></div>
+              </div>
+              <div class="flex flex-col items-center gap-2">
+                <p class="text-xs text-slate-300 break-all max-w-md">${escapeHtml(getJoinUrl(room.code))}</p>
+                <button id="btn-inline-copy-link" class="px-5 py-2.5 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-sm transition">
+                  Copier le lien
+                </button>
+              </div>
+            </div>
+          ` : `
+            ${room.round === '9pg' ? renderHost9PG(room) : ''}
+            ${room.round === '4als' ? renderHost4ALS(room) : ''}
+            ${room.round === 'faf' ? renderHostFaf(room) : ''}
+          `}
+        </main>
+      `;
+    }
+
+    function renderHost9PG(room) {
+      const players = room.players || [];
+      const n = room.ninePG || {};
+      const activePlayer = players.find(p => p.id === n.activeBuzzerId);
+
+      return `
+        <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          ${players.map(p => {
+            const isActive = p.id === n.activeBuzzerId;
+            const isLocked = (n.lockedOutIds || []).includes(p.id);
+            const qualified = (p.score9pg || 0) >= 9;
+            return `
+              <div class="glass-panel rounded-3xl p-5 border-2 transition ${isActive ? 'border-amber-400 bg-amber-500/15 scale-[1.02]' : isLocked ? 'border-rose-500/40 opacity-60' : 'border-cyan-400/20'}">
+                <div class="flex items-center justify-between gap-2 mb-2">
+                  <span class="text-lg font-black text-white truncate">${escapeHtml(p.name)}</span>
+                  ${qualified ? '<span class="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 text-[10px] font-black uppercase">Qualifié</span>' : ''}
+                </div>
+                <div class="text-5xl font-black ${qualified ? 'text-emerald-300' : 'text-amber-300'}">${p.score9pg || 0}</div>
+                <div class="text-xs text-slate-400 font-semibold mt-1">/ 9 points</div>
+              </div>
+            `;
+          }).join('')}
+        </section>
+
+        <section class="glass-panel rounded-3xl p-6 space-y-6">
+          <div class="flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <div class="text-xs font-black uppercase tracking-widest text-cyan-300">Manche 1</div>
+              <h2 class="text-2xl font-black text-white">9 points gagnants</h2>
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="text-xs font-bold text-slate-400 uppercase mr-1">Valeur :</span>
+              ${[1, 2, 3].map(v => `
+                <button data-9pg-val="${v}"
+                  class="w-11 h-11 rounded-xl font-black text-lg transition ${n.questionValue === v ? 'bg-amber-400 text-slate-950 shadow' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'}">
+                  ${v}
+                </button>
+              `).join('')}
+            </div>
+          </div>
+
+          <div class="rounded-2xl p-6 text-center border ${activePlayer ? 'bg-amber-500/15 border-amber-400' : 'bg-slate-950/60 border-slate-700/60'}">
+            ${activePlayer ? `
+              <div class="text-xs font-black uppercase tracking-widest text-amber-300 mb-1">A la main !</div>
+              <div class="text-4xl font-black text-white">${escapeHtml(activePlayer.name)}</div>
+            ` : `
+              <div class="text-lg font-bold text-slate-400">En attente d'un buzz…</div>
+            `}
+          </div>
+
+          <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <button id="btn-9pg-good" ${!activePlayer ? 'disabled' : ''} class="py-4 rounded-2xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-black transition">
+              ✓ Bonne réponse (+${n.questionValue || 1})
+            </button>
+            <button id="btn-9pg-bad" ${!activePlayer ? 'disabled' : ''} class="py-4 rounded-2xl bg-rose-500 hover:bg-rose-400 disabled:opacity-40 text-white font-black transition">
+              ✗ Mauvaise réponse
+            </button>
+            <button id="btn-9pg-next" class="py-4 rounded-2xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black transition">
+              Question suivante
+            </button>
+            <button id="btn-9pg-reset" class="py-4 rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-600/50 font-bold transition">
+              Reset scores
+            </button>
+          </div>
+        </section>
+      `;
+    }
+
+    function renderHost4ALS(room) {
+      const players = room.players || [];
+      const f = room.fourALS || {};
+      const activePlayer = players.find(p => p.id === f.activePlayerId);
+      const streak = f.currentStreak || 0;
+
+      return `
+        <section class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <!-- Sélection du joueur & records -->
+          <div class="glass-panel rounded-3xl p-6 space-y-3">
+            <div class="text-xs font-black uppercase tracking-widest text-cyan-300">Joueurs</div>
+            ${players.map(p => `
+              <button data-4als-player="${p.id}"
+                class="w-full p-4 rounded-2xl border-2 text-left flex items-center justify-between transition ${p.id === f.activePlayerId ? 'bg-cyan-500/20 border-cyan-400' : 'bg-slate-950/50 border-slate-700/60 hover:border-slate-500'}">
+                <span class="font-black text-white">${escapeHtml(p.name)}</span>
+                <span class="text-xs font-black px-2.5 py-1 rounded-full bg-amber-400/15 text-amber-300">Record : ${p.best4als || 0}/4</span>
+              </button>
+            `).join('')}
+          </div>
+
+          <!-- Échelle verticale 0 -> 4 -->
+          <div class="glass-panel rounded-3xl p-6 flex flex-col items-center justify-center">
+            <div class="text-xs font-black uppercase tracking-widest text-cyan-300 mb-4">
+              ${activePlayer ? escapeHtml(activePlayer.name) : 'Sélectionnez un joueur'}
+            </div>
+            <div class="flex flex-col-reverse gap-2.5 w-full max-w-[160px]">
+              ${[1, 2, 3, 4].map(step => `
+                <div class="h-12 rounded-2xl flex items-center justify-center font-black text-2xl border-2 transition ${streak >= step ? 'bg-gradient-to-r from-amber-400 to-yellow-500 border-amber-200 text-slate-950 shadow-lg' : 'bg-slate-950/60 border-slate-700 text-slate-500'}">
+                  ${step}
+                </div>
+              `).join('')}
+            </div>
+          </div>
+
+          <!-- Chrono & contrôles -->
+          <div class="glass-panel rounded-3xl p-6 flex flex-col justify-between gap-4">
+            <div class="text-center bg-slate-950/70 rounded-2xl p-5 border border-slate-700/60">
+              <div class="text-xs font-black uppercase tracking-widest text-slate-400 mb-1">Chrono</div>
+              <div data-timer-4als class="text-6xl font-black text-amber-300">${Math.ceil((f.remainingMs ?? 40000) / 1000)}s</div>
+            </div>
+            <div class="grid grid-cols-2 gap-3">
+              <button id="btn-4als-toggle" ${!activePlayer ? 'disabled' : ''} class="py-3.5 rounded-2xl bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 font-black transition">
+                ${f.running ? '⏸ Pause' : '▶ Lancer'}
+              </button>
+              <button id="btn-4als-reset" class="py-3.5 rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold transition">
+                ↺ Reset
+              </button>
+              <button id="btn-4als-good" ${!activePlayer ? 'disabled' : ''} class="py-4 rounded-2xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-black transition">
+                ✓ Bonne (+1)
+              </button>
+              <button id="btn-4als-bad" ${!activePlayer ? 'disabled' : ''} class="py-4 rounded-2xl bg-rose-500 hover:bg-rose-400 disabled:opacity-40 text-white font-black transition">
+                ✗ Mauvaise (0)
+              </button>
+            </div>
+          </div>
+        </section>
+      `;
+    }
+
+    function renderHostFaf(room) {
+      const players = room.players || [];
+      const f = room.faf || {};
+      const finalists = (f.finalistIds || []).map(id => players.find(p => p.id === id)).filter(Boolean);
+      const activePlayer = players.find(p => p.id === f.activePlayerId);
+
+      return `
+        <section class="glass-panel rounded-3xl p-6 space-y-6">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div class="text-xs font-black uppercase tracking-widest text-amber-300">Manche 3 • Objectif 12 points</div>
+              <h2 class="text-2xl font-black text-white">Face-à-Face / Jeu décisif</h2>
+            </div>
+            <div class="flex flex-wrap gap-2">
+              ${players.map(p => {
+                const selected = (f.finalistIds || []).includes(p.id);
+                return `
+                  <button data-faf-finalist="${p.id}"
+                    class="px-3.5 py-2 rounded-xl text-sm font-black border transition ${selected ? 'bg-amber-400 border-amber-300 text-slate-950' : 'bg-slate-900 border-slate-700 text-slate-300 hover:border-slate-500'}">
+                    ${selected ? '★ ' : ''}${escapeHtml(p.name)}
+                  </button>
+                `;
+              }).join('')}
+            </div>
+          </div>
+
+          <div class="grid grid-cols-1 lg:grid-cols-3 gap-6 items-center">
+            <!-- Finaliste 1 -->
+            ${renderFinalistCard(finalists[0], f, 1)}
+
+            <!-- Décompte par paliers 4 -> 3 -> 2 -> 1 -->
+            <div class="bg-slate-950/80 rounded-3xl p-6 border border-cyan-400/30 text-center space-y-4">
+              <div class="text-xs font-black uppercase tracking-widest text-cyan-300">Palier en jeu</div>
+              <div class="flex justify-center gap-2">
+                ${[4, 3, 2, 1].map(pt => `
+                  <div class="w-12 h-12 rounded-2xl flex items-center justify-center text-2xl font-black border-2 transition ${f.currentPoints === pt ? 'bg-amber-400 border-amber-200 text-slate-950 scale-110 shadow-lg' : 'bg-slate-900 border-slate-700 text-slate-500'}">
+                    ${pt}
+                  </div>
+                `).join('')}
+              </div>
+              <div class="h-3 rounded-full bg-slate-800 overflow-hidden">
+                <div data-faf-progress class="h-full bg-gradient-to-r from-cyan-400 to-amber-400 transition-all duration-100" style="width: 100%"></div>
+              </div>
+              <div class="text-sm font-bold text-slate-300">
+                ${activePlayer ? `Main à <span class="text-amber-300">${escapeHtml(activePlayer.name)}</span>` : f.running ? 'Décompte en cours…' : 'En pause'}
+              </div>
+            </div>
+
+            <!-- Finaliste 2 -->
+            ${renderFinalistCard(finalists[1], f, 2)}
+          </div>
+
+          <div class="grid grid-cols-2 lg:grid-cols-5 gap-3">
+            <button id="btn-faf-toggle" class="py-4 rounded-2xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black transition">
+              ${f.running ? '⏸ Pause' : '▶ Lancer décompte'}
+            </button>
+            <button id="btn-faf-good" ${!activePlayer ? 'disabled' : ''} class="py-4 rounded-2xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-black transition">
+              ✓ Bonne (+${f.currentPoints || 4})
+            </button>
+            <button id="btn-faf-bad" ${!activePlayer ? 'disabled' : ''} class="py-4 rounded-2xl bg-rose-500 hover:bg-rose-400 disabled:opacity-40 text-white font-black transition">
+              ✗ Mauvaise (Passer)
+            </button>
+            <button id="btn-faf-next" class="py-4 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black transition">
+              Question suiv.
+            </button>
+            <button id="btn-faf-reset" class="py-4 rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold transition col-span-2 lg:col-span-1">
+              Reset scores
+            </button>
+          </div>
+        </section>
+      `;
+    }
+
+    function renderFinalistCard(player, faf, slot) {
+      if (!player) {
+        return `
+          <div class="rounded-3xl p-6 border-2 border-dashed border-slate-700 text-center text-slate-500 font-bold">
+            Sélectionnez le finaliste ${slot}
+          </div>
+        `;
+      }
+      const isActive = player.id === faf.activePlayerId;
+      const isLocked = (faf.lockedOutIds || []).includes(player.id);
+      const score = player.scoreFaf || 0;
+      const pct = Math.min(100, (score / 12) * 100);
+      return `
+        <div class="rounded-3xl p-6 border-2 text-center transition ${isActive ? 'bg-amber-500/15 border-amber-400 scale-[1.02]' : isLocked ? 'border-rose-500/40 opacity-60' : 'bg-slate-950/60 border-slate-700'}">
+          <div class="text-xl font-black text-white mb-1">${escapeHtml(player.name)}</div>
+          <div class="text-6xl font-black text-amber-300 mb-3">${score}</div>
+          <div class="h-3 rounded-full bg-slate-800 overflow-hidden mb-1">
+            <div class="h-full bg-gradient-to-r from-amber-400 to-yellow-300 transition-all" style="width:${pct}%"></div>
+          </div>
+          <div class="text-xs font-bold text-slate-400">Objectif : 12 pts</div>
+        </div>
+      `;
+    }
+
+    function bindHostEvents() {
+      document.querySelectorAll('[data-switch-round]').forEach(btn => {
+        btn.onclick = () => switchRound(btn.dataset.switchRound);
+      });
+      const qrBtn = document.getElementById('btn-show-qr');
+      if (qrBtn) qrBtn.onclick = () => openQrModal(state.roomCode);
+      const inlineCopy = document.getElementById('btn-inline-copy-link');
+      if (inlineCopy) inlineCopy.onclick = () => copyTextToClipboard(getJoinUrl(state.roomCode));
+      renderInlineQrCode(state.roomCode);
+
+      const muteBtn = document.getElementById('btn-toggle-mute');
+      if (muteBtn) muteBtn.onclick = () => { state.muted = !state.muted; render(); };
+      const leaveBtn = document.getElementById('btn-leave-host');
+      if (leaveBtn) leaveBtn.onclick = leaveToLanding;
+
+      // 9PG
+      document.querySelectorAll('[data-9pg-val]').forEach(btn => {
+        btn.onclick = () => setQuestionValue9PG(Number(btn.dataset['9pgVal']));
+      });
+      const b9g = document.getElementById('btn-9pg-good'); if (b9g) b9g.onclick = () => judge9PG(true);
+      const b9b = document.getElementById('btn-9pg-bad'); if (b9b) b9b.onclick = () => judge9PG(false);
+      const b9n = document.getElementById('btn-9pg-next'); if (b9n) b9n.onclick = nextQuestion9PG;
+      const b9r = document.getElementById('btn-9pg-reset'); if (b9r) b9r.onclick = resetScores9PG;
+
+      // 4ALS
+      document.querySelectorAll('[data-4als-player]').forEach(btn => {
+        btn.onclick = () => selectPlayer4ALS(btn.dataset['4alsPlayer']);
+      });
+      const b4t = document.getElementById('btn-4als-toggle'); if (b4t) b4t.onclick = toggleTimer4ALS;
+      const b4r = document.getElementById('btn-4als-reset'); if (b4r) b4r.onclick = resetTimer4ALS;
+      const b4g = document.getElementById('btn-4als-good'); if (b4g) b4g.onclick = () => judge4ALS(true);
+      const b4b = document.getElementById('btn-4als-bad'); if (b4b) b4b.onclick = () => judge4ALS(false);
+
+      // Face-à-Face
+      document.querySelectorAll('[data-faf-finalist]').forEach(btn => {
+        btn.onclick = () => toggleFinalist(btn.dataset.fafFinalist);
+      });
+      const bft = document.getElementById('btn-faf-toggle'); if (bft) bft.onclick = startOrResumeFafCountdown;
+      const bfg = document.getElementById('btn-faf-good'); if (bfg) bfg.onclick = () => judgeFaf(true);
+      const bfb = document.getElementById('btn-faf-bad'); if (bfb) bfb.onclick = () => judgeFaf(false);
+      const bfn = document.getElementById('btn-faf-next'); if (bfn) bfn.onclick = nextQuestionFaf;
+      const bfr = document.getElementById('btn-faf-reset'); if (bfr) bfr.onclick = resetScoresFaf;
+    }
+
+    function renderPlayer(room) {
+      const me = (room.players || []).find(p => p.id === state.playerId);
+      const scoreLabel = room.round === '9pg'
+        ? `${me?.score9pg || 0} / 9 pts`
+        : room.round === '4als'
+          ? `Record : ${me?.best4als || 0}/4`
+          : `${me?.scoreFaf || 0} / 12 pts`;
+
+      return `
+        <header class="glass-panel border-b border-cyan-400/20 px-4 py-3 flex items-center justify-between">
+          <div>
+            <div class="text-xs font-black uppercase tracking-widest text-amber-300">Salle ${escapeHtml(room.code)}</div>
+            <div class="text-lg font-black text-white">${escapeHtml(me?.name || state.playerName)}</div>
+          </div>
+          <div class="flex items-center gap-2">
+            <div class="px-3 py-1.5 rounded-xl bg-cyan-500/15 border border-cyan-400/40 text-cyan-200 font-black text-sm">
+              ${scoreLabel}
+            </div>
+            <button id="btn-player-leave" class="px-2.5 py-1.5 rounded-xl bg-slate-800 text-slate-300 text-xs font-bold">
+              Quitter
+            </button>
+          </div>
+        </header>
+
+        <main class="flex-1 flex flex-col items-center justify-center p-5 max-w-md w-full mx-auto">
+          ${room.round === '9pg' ? renderPlayer9PG(room) : ''}
+          ${room.round === '4als' ? renderPlayer4ALS(room) : ''}
+          ${room.round === 'faf' ? renderPlayerFaf(room) : ''}
+        </main>
+      `;
+    }
+
+    function renderPlayer9PG(room) {
+      const n = room.ninePG || {};
+      const isMine = n.activeBuzzerId === state.playerId;
+      const isOther = n.activeBuzzerId && !isMine;
+      const isLocked = (n.lockedOutIds || []).includes(state.playerId);
+      const disabled = Boolean(isMine || isOther || isLocked);
+
+      let btnClass = 'from-rose-500 to-red-700 border-rose-300 shadow-[0_14px_0_#7f1d1d]';
+      let label = 'BUZZ !';
+      if (isMine) { btnClass = 'from-amber-400 to-yellow-500 border-amber-100 text-slate-950 shadow-[0_8px_0_#b45309]'; label = 'À VOUS !'; }
+      else if (isOther) { btnClass = 'from-slate-700 to-slate-800 border-slate-600 text-slate-400'; label = 'BLOQUÉ'; }
+      else if (isLocked) { btnClass = 'from-slate-800 to-slate-900 border-rose-500/40 text-rose-400'; label = 'ERREUR'; }
+
+      return `
+        <div class="w-full text-center space-y-6">
+          <div class="text-sm font-black uppercase tracking-widest text-cyan-300">9 points gagnants • Question à ${n.questionValue || 1} pt(s)</div>
+          <button id="btn-buzz-9pg" ${disabled ? 'disabled' : ''}
+            class="buzzer-btn w-64 h-64 mx-auto rounded-full bg-gradient-to-b ${btnClass} border-4 flex items-center justify-center text-4xl font-black tracking-wide">
+            ${label}
+          </button>
+        </div>
+      `;
+    }
+
+    function renderPlayer4ALS(room) {
+      const f = room.fourALS || {};
+      const isMe = f.activePlayerId === state.playerId;
+      const streak = f.currentStreak || 0;
+      return `
+        <div class="w-full text-center space-y-6">
+          <div class="text-sm font-black uppercase tracking-widest text-cyan-300">4 à la suite</div>
+          <div data-timer-4als class="text-6xl font-black text-amber-300">${Math.ceil((f.remainingMs ?? 40000) / 1000)}s</div>
+          <div class="flex flex-col-reverse gap-2.5 w-40 mx-auto">
+            ${[1, 2, 3, 4].map(step => `
+              <div class="h-12 rounded-2xl flex items-center justify-center font-black text-2xl border-2 ${streak >= step ? 'bg-amber-400 border-amber-200 text-slate-950' : 'bg-slate-900/70 border-slate-700 text-slate-500'}">
+                ${step}
+              </div>
+            `).join('')}
+          </div>
+          <p class="text-sm font-bold text-slate-300">${isMe ? "C'est votre passage !" : "Regardez l'écran principal."}</p>
+        </div>
+      `;
+    }
+
+    function renderPlayerFaf(room) {
+      const f = room.faf || {};
+      const isFinalist = (f.finalistIds || []).includes(state.playerId);
+      const isMine = f.activePlayerId === state.playerId;
+      const isOther = f.activePlayerId && !isMine;
+      const isLocked = (f.lockedOutIds || []).includes(state.playerId);
+      const disabled = !isFinalist || Boolean(isMine || isOther || isLocked || f.winnerId);
+
+      let btnClass = 'from-cyan-500 to-blue-700 border-cyan-200 shadow-[0_14px_0_#1e3a8a]';
+      let label = 'BUZZ !';
+      if (!isFinalist) { btnClass = 'from-slate-800 to-slate-900 border-slate-700 text-slate-400'; label = 'SPECTATEUR'; }
+      else if (isMine) { btnClass = 'from-amber-400 to-yellow-500 border-amber-100 text-slate-950 shadow-[0_8px_0_#b45309]'; label = 'À VOUS !'; }
+      else if (isOther) { btnClass = 'from-slate-700 to-slate-800 border-slate-600 text-slate-400'; label = 'ADVERSAIRE'; }
+      else if (isLocked) { btnClass = 'from-slate-800 to-slate-900 border-rose-500/40 text-rose-400'; label = 'PASSÉ'; }
+
+      return `
+        <div class="w-full text-center space-y-6">
+          <div class="text-sm font-black uppercase tracking-widest text-amber-300">Face-à-Face • Objectif 12 pts</div>
+          <div class="flex justify-center gap-2">
+            ${[4, 3, 2, 1].map(pt => `
+              <div class="w-12 h-12 rounded-2xl flex items-center justify-center text-2xl font-black border-2 ${f.currentPoints === pt ? 'bg-amber-400 border-amber-200 text-slate-950 scale-110' : 'bg-slate-900 border-slate-700 text-slate-500'}">
+                ${pt}
+              </div>
+            `).join('')}
+          </div>
+          <div class="h-2.5 rounded-full bg-slate-800 overflow-hidden">
+            <div data-faf-progress class="h-full bg-gradient-to-r from-cyan-400 to-amber-400 transition-all duration-100" style="width: 100%"></div>
+          </div>
+          <button id="btn-buzz-faf" ${disabled ? 'disabled' : ''}
+            class="buzzer-btn w-60 h-60 mx-auto rounded-full bg-gradient-to-b ${btnClass} border-4 flex items-center justify-center text-3xl font-black tracking-wide">
+            ${label}
+          </button>
+        </div>
+      `;
+    }
+
+    function bindPlayerEvents() {
+      const leave = document.getElementById('btn-player-leave');
+      if (leave) leave.onclick = leaveToLanding;
+      const b9 = document.getElementById('btn-buzz-9pg');
+      if (b9) b9.onclick = buzz9PG;
+      const bf = document.getElementById('btn-buzz-faf');
+      if (bf) bf.onclick = buzzFaf;
+    }
+
+    // =========================================================================
+    // 8. INITIALISATION & RECONNEXION AUTOMATIQUE
+    // =========================================================================
+    async function init() {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          const cred = await signInWithCustomToken(auth, __initial_auth_token);
+          currentUser = cred.user;
+        } else {
+          const cred = await signInAnonymously(auth);
+          currentUser = cred.user;
+        }
+
+        // Lecture du paramètre d'URL ?room=XXXX
+        const params = new URLSearchParams(window.location.search);
+        const urlRoom = (params.get('room') || '').trim().toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
+        if (urlRoom) {
+          state.prefillCode = urlRoom;
+        }
+
+        // Tentative de reconnexion depuis sessionStorage si aucun paramètre ?room= différent
+        const saved = loadSession();
+        if (saved && saved.roomCode && (!urlRoom || urlRoom === saved.roomCode)) {
+          const snap = await getDoc(getRoomDocRef(saved.roomCode));
+          if (snap.exists()) {
+            state.roomCode = saved.roomCode;
+            state.room = snap.data();
+            if (saved.role === 'host') {
+              state.view = 'host';
+              subscribeRoom(saved.roomCode);
+              startLocalTimerLoop();
+              render();
+              return;
+            }
+            if (saved.role === 'player' && saved.playerId) {
+              const exists = (state.room.players || []).some(p => p.id === saved.playerId);
+              if (exists) {
+                state.playerId = saved.playerId;
+                state.playerName = saved.playerName || '';
+                state.view = 'player';
+                subscribeRoom(saved.roomCode);
+                startLocalTimerLoop();
+                render();
+                return;
+              }
+            }
+          }
+          clearSession();
+        }
+
+        state.view = 'landing';
+        startLocalTimerLoop();
+        render();
+      } catch (err) {
+        console.error('Erreur initialisation Firebase:', err);
+        state.view = 'landing';
+        startLocalTimerLoop();
+        render();
+        showToast('Erreur de connexion au serveur.', 'error');
+      }
+    }
+
+    init();
+  </script>
+</body>
+</html>
