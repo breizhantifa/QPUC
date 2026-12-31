@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>QPUC Live — Animateur &amp; Buzzers</title>
   <script src="https://cdn.tailwindcss.com"></script>
-  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -168,29 +168,24 @@
       'use strict';
 
       // =========================================================================
-      // 1. CONSTANTES & CONFIGURATION WEBRTC (PEERJS)
+      // 1. CONSTANTES & CONFIGURATION RÉSEAU TEMPS RÉEL (MQTT OVER WSS)
       // =========================================================================
-      const SESSION_KEY = 'qpuc_live_p2p_session_2026';
-      const HOST_STATE_KEY = 'qpuc_live_p2p_host_state_2026';
+      const SESSION_KEY = 'qpuc_live_ws_session_2026';
+      const HOST_STATE_KEY = 'qpuc_live_ws_host_state_2026';
       const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; // 4 lettres sans I ni O
-      const PEER_PREFIX = 'qpuc-live-2026-';
+      const TOPIC_PREFIX = 'qpuc-live-2026-v3/';
       const CONNECT_TIMEOUT_MS = 10000;
+
+      // 3 brokers publics WSS gratuits (dont port 443 pour passer les réseaux filtrés)
+      const MQTT_BROKERS = [
+        { id: 0, name: 'EMQX',          url: 'wss://broker.emqx.io:8084/mqtt' },
+        { id: 1, name: 'HiveMQ',        url: 'wss://broker.hivemq.com:8884/mqtt' },
+        { id: 2, name: 'Eclipse (443)', url: 'wss://mqtt.eclipseprojects.io:443/mqtt' }
+      ];
 
       const FAF_MODES = {
         '20s': { label: '20s Officiel', totalMs: 20000, zones: [8, 6, 4, 2] },
         '30s': { label: '30s Confort',  totalMs: 30000, zones: [12, 9, 6, 3] }
-      };
-
-      const PEER_CONFIG = {
-        debug: 0,
-        config: {
-          iceServers: [
-            { urls: 'stun:stun.l.google.com:19302' },
-            { urls: 'stun:stun1.l.google.com:19302' },
-            { urls: 'stun:stun2.l.google.com:19302' },
-            { urls: 'stun:stun.cloudflare.com:3478' }
-          ]
-        }
       };
 
       // État local global
@@ -198,6 +193,10 @@
         view: 'landing',          // 'landing' | 'host' | 'player'
         roomCode: '',
         prefillCode: '',
+        prefillBroker: null,
+        brokerIndex: null,
+        hostSessionId: null,
+        lastStateSeq: 0,
         playerId: null,
         playerName: '',
         room: null,
@@ -216,11 +215,11 @@
         lastQualifiedEventId: null,
         lastFxEventId: null,
         celebrationTimers: [],
-        // Réseau PeerJS
-        peer: null,
-        hostConnections: new Map(), // playerId -> DataConnection (côté Animateur)
-        playerConn: null,           // DataConnection vers l'Animateur (côté Joueur)
-        connectTimeoutId: null
+        // Réseau MQTT over WSS (un seul socket léger par appareil -> supporte 4+ joueurs sans limite)
+        mqttClient: null,
+        probeClients: [],
+        connectTimeoutId: null,
+        heartbeatIntervalId: null
       };
 
       // =========================================================================
@@ -247,8 +246,17 @@
         return 'p_' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
       }
 
+      function generateClientId(role) {
+        return `qpuc_${role}_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`;
+      }
+
+      function getTopicBase(code) {
+        return `${TOPIC_PREFIX}${code}`;
+      }
+
       function getJoinUrl(code) {
-        return `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(code)}`;
+        const bParam = state.brokerIndex !== null ? `&b=${state.brokerIndex}` : '';
+        return `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(code)}${bParam}`;
       }
 
       function getSyncedNow() {
@@ -263,7 +271,9 @@
         try {
           const raw = sessionStorage.getItem(SESSION_KEY);
           return raw ? JSON.parse(raw) : null;
-        } catch (e) { return null; }
+        } catch (e) {
+          return null;
+        }
       }
 
       function clearSession() {
@@ -281,7 +291,9 @@
         try {
           const raw = sessionStorage.getItem(HOST_STATE_KEY);
           return raw ? JSON.parse(raw) : null;
-        } catch (e) { return null; }
+        } catch (e) {
+          return null;
+        }
       }
 
       function vibrate(pattern = 60) {
@@ -290,7 +302,7 @@
         } catch (e) {}
       }
 
-      // Moteur audio synthétique (Web Audio API)
+      // Moteur audio synthétique (Web Audio API, aucune ressource externe)
       let audioCtx = null;
       function getAudioCtx() {
         if (!audioCtx) {
@@ -332,45 +344,6 @@
           playTone(659.25, 0.14, 'triangle', 0.18, 0.09);
           playTone(783.99, 0.26, 'triangle', 0.22, 0.18);
         },
-        streakStep(step = 1) {
-          const base = 440 * Math.pow(1.12246, step * 2);
-          playTone(base, 0.11, 'triangle', 0.2, 0);
-          playTone(base * 1.25, 0.14, 'triangle', 0.22, 0.08);
-          playTone(base * 1.5, 0.22, 'sine', 0.2, 0.16);
-        },
-        rocketLaunch() {
-          const ctx = getAudioCtx();
-          if (state.muted || !ctx) return;
-          try {
-            const osc = ctx.createOscillator();
-            const gain = ctx.createGain();
-            osc.type = 'sine';
-            osc.frequency.setValueAtTime(280, ctx.currentTime);
-            osc.frequency.exponentialRampToValueAtTime(920 + Math.random() * 300, ctx.currentTime + 0.28);
-            gain.gain.setValueAtTime(0.001, ctx.currentTime);
-            gain.gain.exponentialRampToValueAtTime(0.06, ctx.currentTime + 0.06);
-            gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.3);
-            osc.connect(gain);
-            gain.connect(ctx.destination);
-            osc.start();
-            osc.stop(ctx.currentTime + 0.32);
-          } catch (e) {}
-        },
-        fireworkPop() {
-          playTone(130 + Math.random() * 90, 0.16, 'sawtooth', 0.12, 0);
-          playTone(880 + Math.random() * 620, 0.16, 'sine', 0.08, 0.04);
-          playTone(1420 + Math.random() * 680, 0.12, 'triangle', 0.07, 0.08);
-        },
-        qualified() {
-          // Fanfare TV de qualification
-          playTone(523.25, 0.12, 'triangle', 0.22, 0);
-          playTone(659.25, 0.12, 'triangle', 0.22, 0.09);
-          playTone(783.99, 0.14, 'triangle', 0.24, 0.18);
-          playTone(1046.5, 0.22, 'sawtooth', 0.15, 0.27);
-          playTone(1046.5, 0.45, 'triangle', 0.26, 0.27);
-          playTone(1318.5, 0.45, 'triangle', 0.18, 0.36);
-          playTone(1567.98, 0.55, 'sine', 0.16, 0.45);
-        },
         wrong() {
           playTone(220, 0.2, 'sawtooth', 0.16, 0);
           playTone(164.81, 0.32, 'sawtooth', 0.18, 0.12);
@@ -385,535 +358,30 @@
           playTone(320, 0.25, 'square', 0.16, 0);
           playTone(220, 0.45, 'square', 0.16, 0.22);
         },
-        victory() {
-          // Grande fanfare apothéose de Champion
-          const notes = [
-            [261.63, 0.2, 'sawtooth', 0.12, 0],
-            [523.25, 0.14, 'triangle', 0.24, 0],
-            [659.25, 0.14, 'triangle', 0.24, 0.12],
-            [783.99, 0.14, 'triangle', 0.24, 0.24],
-            [1046.5, 0.22, 'triangle', 0.26, 0.36],
-            [783.99, 0.12, 'triangle', 0.22, 0.54],
-            [1046.5, 0.65, 'triangle', 0.28, 0.66],
-            [1318.5, 0.65, 'sawtooth', 0.12, 0.66],
-            [1567.98, 0.72, 'triangle', 0.22, 0.72],
-            [2093.0, 0.8, 'sine', 0.15, 0.82]
-          ];
-          notes.forEach(([f, d, t, v, del]) => playTone(f, d, t, v, del));
+        streakStep(step) {
+          const base = [523.25, 587.33, 659.25, 783.99][Math.max(0, Math.min(3, (step || 1) - 1))];
+          playTone(base, 0.14, 'triangle', 0.2, 0);
+          playTone(base * 1.25, 0.22, 'triangle', 0.22, 0.09);
+        },
+        qualified() {
+          playTone(523.25, 0.12, 'triangle', 0.2, 0);
+          playTone(659.25, 0.12, 'triangle', 0.2, 0.1);
+          playTone(783.99, 0.14, 'triangle', 0.22, 0.2);
+          playTone(1046.5, 0.38, 'triangle', 0.26, 0.32);
         },
         fourInARow() {
-          // Méga jingle "4 À LA SUITE !"
-          const notes = [
-            [392.0, 0.11, 'sawtooth', 0.12, 0],
-            [523.25, 0.11, 'triangle', 0.24, 0],
-            [659.25, 0.11, 'triangle', 0.24, 0.09],
-            [783.99, 0.12, 'triangle', 0.25, 0.18],
-            [1046.5, 0.2, 'triangle', 0.28, 0.27],
-            [987.77, 0.1, 'triangle', 0.2, 0.44],
-            [1046.5, 0.55, 'triangle', 0.3, 0.54],
-            [1318.5, 0.55, 'triangle', 0.22, 0.58],
-            [1567.98, 0.65, 'sine', 0.18, 0.66]
-          ];
-          notes.forEach(([f, d, t, v, del]) => playTone(f, d, t, v, del));
+          const notes = [523.25, 659.25, 783.99, 1046.5, 783.99, 1046.5];
+          const delays = [0, 0.1, 0.2, 0.32, 0.5, 0.62];
+          const durs = [0.12, 0.12, 0.14, 0.18, 0.12, 0.5];
+          notes.forEach((n, i) => playTone(n, durs[i], 'triangle', 0.24, delays[i]));
+        },
+        victory() {
+          const notes = [523.25, 659.25, 783.99, 1046.5, 987.77, 1046.5, 1318.51];
+          const delays = [0, 0.11, 0.22, 0.34, 0.52, 0.64, 0.78];
+          const durs = [0.14, 0.14, 0.14, 0.2, 0.12, 0.15, 0.55];
+          notes.forEach((n, i) => playTone(n, durs[i], 'triangle', 0.25, delays[i]));
         }
       };
-
-      // =========================================================================
-      // MOTEUR DE FEUX D'ARTIFICE & CONFETTIS 60 FPS (CANVAS + EFFETS PLATEAU TV)
-      // =========================================================================
-      const fxEngine = {
-        canvas: null,
-        ctx: null,
-        width: 0,
-        height: 0,
-        rafId: null,
-        rockets: [],
-        sparks: [],
-        confetti: []
-      };
-
-      const FX_PALETTES = [
-        ['#fde047', '#fbbf24', '#ffffff', '#f59e0b'],
-        ['#38bdf8', '#22d3ee', '#ffffff', '#818cf8'],
-        ['#34d399', '#6ee7b7', '#fde047', '#ffffff'],
-        ['#f472b6', '#fb7185', '#fde047', '#ffffff'],
-        ['#c084fc', '#f472b6', '#38bdf8', '#ffffff']
-      ];
-
-      function initFxCanvas() {
-        fxEngine.canvas = document.getElementById('fx-canvas');
-        if (!fxEngine.canvas) return;
-        fxEngine.ctx = fxEngine.canvas.getContext('2d');
-        resizeFxCanvas();
-        window.addEventListener('resize', resizeFxCanvas);
-      }
-
-      function resizeFxCanvas() {
-        if (!fxEngine.canvas || !fxEngine.ctx) return;
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        fxEngine.width = window.innerWidth;
-        fxEngine.height = window.innerHeight;
-        fxEngine.canvas.width = Math.floor(fxEngine.width * dpr);
-        fxEngine.canvas.height = Math.floor(fxEngine.height * dpr);
-        fxEngine.canvas.style.width = `${fxEngine.width}px`;
-        fxEngine.canvas.style.height = `${fxEngine.height}px`;
-        fxEngine.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      }
-
-      function ensureFxLoop() {
-        if (!fxEngine.ctx) initFxCanvas();
-        if (!fxEngine.ctx || fxEngine.rafId) return;
-        fxEngine.rafId = requestAnimationFrame(stepFxLoop);
-      }
-
-      function stepFxLoop() {
-        const ctx = fxEngine.ctx;
-        if (!ctx) {
-          fxEngine.rafId = null;
-          return;
-        }
-        ctx.clearRect(0, 0, fxEngine.width, fxEngine.height);
-
-        // 1) Fusées montantes
-        for (let i = fxEngine.rockets.length - 1; i >= 0; i--) {
-          const r = fxEngine.rockets[i];
-          r.trail.push({ x: r.x, y: r.y });
-          if (r.trail.length > 9) r.trail.shift();
-
-          r.x += r.vx;
-          r.y += r.vy;
-          r.vy += 0.14;
-
-          // Traînée lumineuse
-          for (let t = 0; t < r.trail.length; t++) {
-            const pt = r.trail[t];
-            const ratio = (t + 1) / r.trail.length;
-            ctx.beginPath();
-            ctx.arc(pt.x, pt.y, 2.2 * ratio, 0, Math.PI * 2);
-            ctx.fillStyle = r.color;
-            ctx.globalAlpha = ratio * 0.85;
-            ctx.fill();
-          }
-          ctx.globalAlpha = 1;
-
-          if (r.y <= r.targetY || r.vy >= -1.2) {
-            explodeFireworkAt(r.x, r.y, r.palette, r.count, r.withSound);
-            fxEngine.rockets.splice(i, 1);
-          }
-        }
-
-        // 2) Étincelles d'explosion
-        for (let i = fxEngine.sparks.length - 1; i >= 0; i--) {
-          const s = fxEngine.sparks[i];
-          s.px = s.x;
-          s.py = s.y;
-          s.vx *= s.drag;
-          s.vy = s.vy * s.drag + s.gravity;
-          s.x += s.vx;
-          s.y += s.vy;
-          s.life -= s.decay;
-
-          if (s.life <= 0) {
-            fxEngine.sparks.splice(i, 1);
-            continue;
-          }
-
-          const twinkle = s.twinkle ? (0.55 + Math.random() * 0.45) : 1;
-          ctx.globalAlpha = Math.max(0, s.life * twinkle);
-          ctx.strokeStyle = s.color;
-          ctx.lineWidth = s.size;
-          ctx.lineCap = 'round';
-          ctx.beginPath();
-          ctx.moveTo(s.px, s.py);
-          ctx.lineTo(s.x, s.y);
-          ctx.stroke();
-
-          ctx.fillStyle = '#ffffff';
-          ctx.beginPath();
-          ctx.arc(s.x, s.y, s.size * 0.45, 0, Math.PI * 2);
-          ctx.fill();
-        }
-
-        // 3) Confettis Canvas
-        for (let i = fxEngine.confetti.length - 1; i >= 0; i--) {
-          const c = fxEngine.confetti[i];
-          c.vx *= 0.992;
-          c.vy += c.gravity;
-          c.x += c.vx + Math.sin(c.tilt) * 0.7;
-          c.y += c.vy;
-          c.tilt += c.tiltSpeed;
-          c.rot += c.rotSpeed;
-          c.life -= c.decay;
-
-          if (c.life <= 0 || c.y > fxEngine.height + 40) {
-            fxEngine.confetti.splice(i, 1);
-            continue;
-          }
-
-          ctx.save();
-          ctx.globalAlpha = Math.min(1, c.life * 1.4);
-          ctx.translate(c.x, c.y);
-          ctx.rotate(c.rot);
-          ctx.scale(1, Math.cos(c.tilt));
-          ctx.fillStyle = c.color;
-          ctx.fillRect(-c.w / 2, -c.h / 2, c.w, c.h);
-          ctx.restore();
-        }
-
-        ctx.globalAlpha = 1;
-
-        if (fxEngine.rockets.length || fxEngine.sparks.length || fxEngine.confetti.length) {
-          fxEngine.rafId = requestAnimationFrame(stepFxLoop);
-        } else {
-          fxEngine.rafId = null;
-        }
-      }
-
-      function explodeFireworkAt(x, y, palette = null, count = 64, withSound = true) {
-        if (!fxEngine.ctx) initFxCanvas();
-        const pal = palette || FX_PALETTES[Math.floor(Math.random() * FX_PALETTES.length)];
-        if (withSound) sfx.fireworkPop();
-
-        // Anneau principal massif
-        for (let i = 0; i < count; i++) {
-          const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.14;
-          const speed = 2.4 + Math.random() * 7.8;
-          fxEngine.sparks.push({
-            x, y, px: x, py: y,
-            vx: Math.cos(angle) * speed,
-            vy: Math.sin(angle) * speed,
-            drag: 0.955 + Math.random() * 0.02,
-            gravity: 0.08 + Math.random() * 0.05,
-            color: pal[i % pal.length],
-            size: 2.2 + Math.random() * 2.8,
-            life: 0.85 + Math.random() * 0.35,
-            decay: 0.013 + Math.random() * 0.012,
-            twinkle: Math.random() > 0.35
-          });
-        }
-        // Cœur intérieur brillant
-        const inner = Math.floor(count * 0.35);
-        for (let i = 0; i < inner; i++) {
-          const angle = Math.random() * Math.PI * 2;
-          const speed = 0.8 + Math.random() * 3.2;
-          fxEngine.sparks.push({
-            x, y, px: x, py: y,
-            vx: Math.cos(angle) * speed,
-            vy: Math.sin(angle) * speed,
-            drag: 0.94,
-            gravity: 0.05,
-            color: '#ffffff',
-            size: 2.6,
-            life: 0.75,
-            decay: 0.022,
-            twinkle: true
-          });
-        }
-        ensureFxLoop();
-      }
-
-      function launchRocket(targetXVw = null, targetYVh = null, palette = null, count = 68, withSound = true) {
-        if (!fxEngine.ctx) initFxCanvas();
-        const w = fxEngine.width || window.innerWidth;
-        const h = fxEngine.height || window.innerHeight;
-        const tx = ((targetXVw ?? (12 + Math.random() * 76)) / 100) * w;
-        const ty = ((targetYVh ?? (12 + Math.random() * 38)) / 100) * h;
-        const startX = tx + (Math.random() - 0.5) * (w * 0.16);
-        const startY = h + 10;
-        const pal = palette || FX_PALETTES[Math.floor(Math.random() * FX_PALETTES.length)];
-        const distY = Math.max(120, startY - ty);
-        const vy = -Math.sqrt(2 * 0.14 * distY) - 2.2;
-        const frames = Math.max(18, Math.abs(vy) / 0.14 * 0.65);
-        const vx = (tx - startX) / frames;
-
-        if (withSound) sfx.rocketLaunch();
-        fxEngine.rockets.push({
-          x: startX,
-          y: startY,
-          vx,
-          vy,
-          targetY: ty,
-          color: pal[0],
-          palette: pal,
-          count,
-          withSound,
-          trail: []
-        });
-        ensureFxLoop();
-      }
-
-      function launchFireworkBurst(xVw = null, yVh = null, withSound = true, palette = null, count = 66) {
-        const w = fxEngine.width || window.innerWidth;
-        const h = fxEngine.height || window.innerHeight;
-        const x = ((xVw ?? (14 + Math.random() * 72)) / 100) * w;
-        const y = ((yVh ?? (12 + Math.random() * 44)) / 100) * h;
-        explodeFireworkAt(x, y, palette, count, withSound);
-      }
-
-      function clearCelebrationTimers() {
-        state.celebrationTimers.forEach(id => clearTimeout(id));
-        state.celebrationTimers = [];
-      }
-
-      function scheduleFx(fn, delayMs) {
-        const id = setTimeout(fn, delayMs);
-        state.celebrationTimers.push(id);
-      }
-
-      function flashScreen(color = 'rgba(251, 191, 36, 0.55)') {
-        const layer = document.getElementById('fx-layer') || document.body;
-        const flash = document.createElement('div');
-        flash.className = 'screen-flash';
-        flash.style.background = `radial-gradient(circle at 50% 50%, ${color} 0%, rgba(255,255,255,0.25) 55%, transparent 100%)`;
-        layer.appendChild(flash);
-        setTimeout(() => flash.remove(), 800);
-      }
-
-      function triggerScreenShake() {
-        const appEl = document.getElementById('app');
-        if (!appEl) return;
-        appEl.classList.remove('celebration-shake');
-        void appEl.offsetWidth;
-        appEl.classList.add('celebration-shake');
-        setTimeout(() => appEl.classList.remove('celebration-shake'), 600);
-      }
-
-      // Pluie de confettis Canvas depuis le haut
-      function launchConfetti(count = 90) {
-        if (!fxEngine.ctx) initFxCanvas();
-        const w = fxEngine.width || window.innerWidth;
-        const colors = ['#fbbf24', '#38bdf8', '#34d399', '#f472b6', '#a78bfa', '#fb7185', '#facc15', '#ffffff'];
-        for (let i = 0; i < count; i++) {
-          fxEngine.confetti.push({
-            x: Math.random() * w,
-            y: -15 - Math.random() * 140,
-            vx: (Math.random() - 0.5) * 3.2,
-            vy: 2.2 + Math.random() * 4.2,
-            gravity: 0.065 + Math.random() * 0.04,
-            w: 8 + Math.random() * 9,
-            h: 5 + Math.random() * 7,
-            color: colors[i % colors.length],
-            rot: Math.random() * Math.PI * 2,
-            rotSpeed: (Math.random() - 0.5) * 0.24,
-            tilt: Math.random() * Math.PI,
-            tiltSpeed: 0.08 + Math.random() * 0.14,
-            life: 1.0,
-            decay: 0.0045 + Math.random() * 0.004
-          });
-        }
-        ensureFxLoop();
-      }
-
-      // Canons à confettis Canvas depuis les coins bas gauche & droit
-      function launchConfettiCannons(perSide = 45) {
-        if (!fxEngine.ctx) initFxCanvas();
-        const w = fxEngine.width || window.innerWidth;
-        const h = fxEngine.height || window.innerHeight;
-        const colors = ['#fbbf24', '#38bdf8', '#34d399', '#f472b6', '#fde047', '#fb7185', '#ffffff'];
-        ['left', 'right'].forEach(side => {
-          for (let i = 0; i < perSide; i++) {
-            const dir = side === 'left' ? 1 : -1;
-            const angle = (side === 'left' ? -Math.PI * 0.34 : -Math.PI * 0.66) + (Math.random() - 0.5) * 0.55;
-            const speed = 10 + Math.random() * 14;
-            fxEngine.confetti.push({
-              x: side === 'left' ? 16 : w - 16,
-              y: h - 10,
-              vx: Math.cos(angle) * speed + dir * (Math.random() * 2),
-              vy: Math.sin(angle) * speed,
-              gravity: 0.26 + Math.random() * 0.08,
-              w: 8 + Math.random() * 9,
-              h: 5 + Math.random() * 7,
-              color: colors[Math.floor(Math.random() * colors.length)],
-              rot: Math.random() * Math.PI * 2,
-              rotSpeed: (Math.random() - 0.5) * 0.32,
-              tilt: Math.random() * Math.PI,
-              tiltSpeed: 0.1 + Math.random() * 0.18,
-              life: 1.0,
-              decay: 0.0055 + Math.random() * 0.004
-            });
-          }
-        });
-        ensureFxLoop();
-      }
-
-      // Salve d'emojis festifs qui jaillissent partout
-      function launchEmojiBurst(emojis = ['🎉', '🏆', '✨', '🔥', '👑', '🎊'], count = 24) {
-        const layer = document.getElementById('fx-layer') || document.body;
-        for (let i = 0; i < count; i++) {
-          const el = document.createElement('div');
-          el.textContent = emojis[i % emojis.length];
-          el.style.position = 'fixed';
-          el.style.left = `${5 + Math.random() * 90}vw`;
-          el.style.bottom = '-40px';
-          el.style.fontSize = `${24 + Math.random() * 26}px`;
-          el.style.pointerEvents = 'none';
-          el.style.userSelect = 'none';
-          layer.appendChild(el);
-
-          const drift = (Math.random() - 0.5) * 26;
-          const dur = 1900 + Math.random() * 1400;
-          const delay = Math.random() * 450;
-          if (el.animate) {
-            el.animate([
-              { transform: 'translate3d(0, 0, 0) scale(0.5) rotate(-18deg)', opacity: 0 },
-              { transform: `translate3d(${drift * 0.4}vw, -45vh, 0) scale(1.25) rotate(12deg)`, opacity: 1, offset: 0.35 },
-              { transform: `translate3d(${drift}vw, -112vh, 0) scale(0.9) rotate(-15deg)`, opacity: 0 }
-            ], { duration: dur, delay, easing: 'ease-out', fill: 'forwards' });
-          }
-          setTimeout(() => el.remove(), dur + delay + 120);
-        }
-      }
-
-      // Bannière flash non-bloquante (pour chaque bonne réponse / palier 1-2-3)
-      function showFxBanner(title, subtitle = '', theme = 'gold') {
-        const layer = document.getElementById('fx-banner-layer');
-        if (!layer) return;
-        const themes = {
-          gold: 'from-amber-400 via-yellow-300 to-orange-400 text-slate-950 border-white/80 shadow-[0_0_45px_rgba(251,191,36,0.75)]',
-          emerald: 'from-emerald-400 via-teal-300 to-cyan-300 text-slate-950 border-white/80 shadow-[0_0_45px_rgba(52,211,153,0.75)]',
-          cyan: 'from-cyan-400 via-sky-300 to-blue-400 text-slate-950 border-white/80 shadow-[0_0_45px_rgba(56,189,248,0.75)]'
-        };
-        const banner = document.createElement('div');
-        banner.className = `fx-banner-pop fixed top-20 left-1/2 px-6 py-3 rounded-3xl border-2 bg-gradient-to-r text-center whitespace-nowrap ${themes[theme] || themes.gold}`;
-        banner.innerHTML = `
-          <div class="text-xl sm:text-3xl font-black tracking-tight">${escapeHtml(title)}</div>
-          ${subtitle ? `<div class="text-xs sm:text-sm font-black uppercase tracking-wider opacity-90">${escapeHtml(subtitle)}</div>` : ''}
-        `;
-        layer.innerHTML = '';
-        layer.appendChild(banner);
-        setTimeout(() => banner.remove(), 2200);
-      }
-
-      // Orchestrateur de célébrations pour CHAQUE mode et CHAQUE étape
-      function triggerMegaCelebration(type = '4als-win', meta = {}) {
-        // Pour les mini-célébrations de points/paliers, on n'efface pas les timers d'un show déjà en cours
-        const isMajor = ['9pg-qualified', '9pg-round-end', '4als-win', '4als-finalists', 'faf-victory', 'manual-party'].includes(type);
-        if (isMajor) {
-          clearCelebrationTimers();
-          triggerScreenShake();
-        }
-
-        if (type === 'point-9pg') {
-          const pts = meta.pts || 1;
-          launchConfetti(28 + pts * 16);
-          if (pts >= 2) launchConfettiCannons(16 + pts * 6);
-          for (let i = 0; i < pts; i++) {
-            scheduleFx(() => launchRocket(20 + Math.random() * 60, 16 + Math.random() * 28, FX_PALETTES[i % FX_PALETTES.length], 52, true), i * 160);
-          }
-          showFxBanner(`+${pts} PT${pts > 1 ? 'S' : ''} ${meta.playerName || ''} !`, `9 points gagnants • ${meta.score || 0}/9`, 'gold');
-          return;
-        }
-
-        if (type === '4als-step') {
-          const step = meta.streak || 1;
-          launchConfetti(24 + step * 22);
-          if (step >= 2) launchConfettiCannons(18 + step * 8);
-          const rockets = step === 1 ? 1 : step === 2 ? 2 : 4;
-          for (let i = 0; i < rockets; i++) {
-            scheduleFx(() => launchRocket(18 + Math.random() * 64, 15 + Math.random() * 30, FX_PALETTES[(step + i) % FX_PALETTES.length], 54 + step * 8, true), i * 130);
-          }
-          if (step === 3) {
-            flashScreen('rgba(251, 191, 36, 0.32)');
-            launchEmojiBurst(['🔥', '⚡', '✨'], 12);
-          }
-          showFxBanner(`🔥 ${step} À LA SUITE !`, `${meta.playerName || ''} — Encore ${4 - step} !`, step === 3 ? 'gold' : 'cyan');
-          return;
-        }
-
-        if (type === 'point-faf') {
-          const pts = meta.pts || 1;
-          launchConfetti(30 + pts * 18);
-          launchConfettiCannons(14 + pts * 8);
-          const rockets = Math.max(2, pts + 1);
-          for (let i = 0; i < rockets; i++) {
-            scheduleFx(() => launchRocket(16 + Math.random() * 68, 14 + Math.random() * 32, FX_PALETTES[i % FX_PALETTES.length], 58 + pts * 6, true), i * 140);
-          }
-          if (pts >= 3) flashScreen('rgba(251, 191, 36, 0.38)');
-          showFxBanner(`⚡ +${pts} PT${pts > 1 ? 'S' : ''} ${meta.playerName || ''} !`, `Score : ${meta.score || 0} / ${meta.targetScore || 12}`, pts >= 3 ? 'gold' : 'cyan');
-          return;
-        }
-
-        if (type === '9pg-qualified' || type === '9pg-round-end') {
-          const isEnd = type === '9pg-round-end';
-          flashScreen('rgba(52, 211, 153, 0.62)');
-          launchConfetti(isEnd ? 150 : 110);
-          launchConfettiCannons(isEnd ? 52 : 38);
-          launchEmojiBurst(['🎟️', '🎉', '⭐', '🏆', '✨', '💚', '🎆'], isEnd ? 30 : 22);
-          const totalRockets = isEnd ? 13 : 9;
-          for (let i = 0; i < totalRockets; i++) {
-            scheduleFx(() => {
-              launchRocket(12 + Math.random() * 76, 12 + Math.random() * 36, FX_PALETTES[i % FX_PALETTES.length], 76, true);
-            }, i * 240);
-          }
-          scheduleFx(() => {
-            flashScreen('rgba(251, 191, 36, 0.4)');
-            launchConfettiCannons(36);
-          }, 950);
-          scheduleFx(() => launchConfetti(80), 1700);
-          return;
-        }
-
-        if (type === '4als-win' || type === '4als-finalists') {
-          flashScreen('rgba(251, 191, 36, 0.72)');
-          launchConfetti(150);
-          launchConfettiCannons(55);
-          launchEmojiBurst(
-            type === '4als-finalists'
-              ? ['⚔️', '🏆', '🔥', '👑', '🎉', '🎆', '✨']
-              : ['🔥', '🏆', '🎉', '⚡', '👑', '🎊', '🎆', '✨'],
-            32
-          );
-          for (let i = 0; i < 14; i++) {
-            scheduleFx(() => {
-              launchRocket(10 + Math.random() * 80, 10 + Math.random() * 38, FX_PALETTES[i % FX_PALETTES.length], 82, true);
-            }, i * 220);
-          }
-          scheduleFx(() => {
-            flashScreen('rgba(56, 189, 248, 0.42)');
-            launchConfettiCannons(44);
-          }, 980);
-          scheduleFx(() => {
-            launchConfetti(90);
-            launchEmojiBurst(['🏆', '🔥', '🎉', '✨'], 18);
-          }, 1900);
-          return;
-        }
-
-        if (type === 'faf-victory') {
-          flashScreen('rgba(251, 191, 36, 0.82)');
-          launchConfetti(180);
-          launchConfettiCannons(65);
-          launchEmojiBurst(['🏆', '👑', '🎉', '🔥', '⭐', '🎊', '🥂', '🎆', '✨'], 38);
-          for (let i = 0; i < 20; i++) {
-            scheduleFx(() => {
-              launchRocket(8 + Math.random() * 84, 10 + Math.random() * 40, FX_PALETTES[i % FX_PALETTES.length], 88, true);
-            }, i * 210);
-          }
-          scheduleFx(() => {
-            flashScreen('rgba(251, 191, 36, 0.5)');
-            launchConfettiCannons(55);
-          }, 1100);
-          scheduleFx(() => {
-            flashScreen('rgba(56, 189, 248, 0.4)');
-            launchConfetti(120);
-            launchConfettiCannons(45);
-            launchEmojiBurst(['👑', '🏆', '🎆', '🥂', '🎉'], 24);
-          }, 2300);
-          return;
-        }
-
-        if (type === 'manual-party') {
-          flashScreen('rgba(251, 191, 36, 0.48)');
-          launchConfetti(110);
-          launchConfettiCannons(45);
-          launchEmojiBurst(['🎆', '🎉', '✨', '🔥', '🎊'], 22);
-          for (let i = 0; i < 8; i++) {
-            scheduleFx(() => {
-              launchRocket(12 + Math.random() * 76, 12 + Math.random() * 36, FX_PALETTES[i % FX_PALETTES.length], 76, true);
-            }, i * 210);
-          }
-        }
-      }
 
       // Notifications Toast
       function showToast(message, type = 'info') {
@@ -936,7 +404,7 @@
         }, 2800);
       }
 
-      // Copie compatible iFrame (execCommand)
+      // Copie presse-papiers compatible iFrame (execCommand)
       function copyTextToClipboard(text) {
         const textarea = document.createElement('textarea');
         textarea.value = text;
@@ -955,8 +423,242 @@
       }
 
       // =========================================================================
-      // 3. MODALES (QR CODE & CÉLÉBRATIONS)
+      // 3. MOTEUR FX (FEUX D'ARTIFICE, CONFETTIS, FLASHS) & MODALES
       // =========================================================================
+      const FX_COLORS = ['#fbbf24', '#38bdf8', '#34d399', '#f472b6', '#a78bfa', '#fb7185', '#fef08a', '#ffffff'];
+      let fxCanvas = null;
+      let fxCtx = null;
+      let fxParticles = [];
+      let fxRafId = null;
+
+      function resizeFxCanvas() {
+        if (!fxCanvas) return;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        fxCanvas.width = Math.floor(window.innerWidth * dpr);
+        fxCanvas.height = Math.floor(window.innerHeight * dpr);
+        fxCanvas.style.width = `${window.innerWidth}px`;
+        fxCanvas.style.height = `${window.innerHeight}px`;
+        if (fxCtx) fxCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+
+      function initFxCanvas() {
+        fxCanvas = document.getElementById('fx-canvas');
+        if (!fxCanvas) return;
+        fxCtx = fxCanvas.getContext('2d');
+        resizeFxCanvas();
+        window.addEventListener('resize', resizeFxCanvas);
+      }
+
+      function startFxLoop() {
+        if (fxRafId || !fxCtx) return;
+        const step = () => {
+          fxCtx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+          for (let i = fxParticles.length - 1; i >= 0; i--) {
+            const p = fxParticles[i];
+            p.x += p.vx;
+            p.y += p.vy;
+            p.vy += p.gravity;
+            p.vx *= p.drag;
+            p.vy *= p.drag;
+            p.rot += p.vRot;
+            p.life -= p.decay;
+            if (p.life <= 0 || p.y > window.innerHeight + 60) {
+              fxParticles.splice(i, 1);
+              continue;
+            }
+            fxCtx.save();
+            fxCtx.globalAlpha = Math.max(0, Math.min(1, p.life));
+            fxCtx.translate(p.x, p.y);
+            fxCtx.rotate(p.rot);
+            fxCtx.fillStyle = p.color;
+            if (p.shape === 'rect') {
+              fxCtx.fillRect(-p.size / 2, -p.size / 4, p.size, p.size * 0.55);
+            } else {
+              fxCtx.beginPath();
+              fxCtx.arc(0, 0, p.size / 2, 0, Math.PI * 2);
+              fxCtx.fill();
+            }
+            fxCtx.restore();
+          }
+          if (fxParticles.length > 0) {
+            fxRafId = requestAnimationFrame(step);
+          } else {
+            fxRafId = null;
+          }
+        };
+        fxRafId = requestAnimationFrame(step);
+      }
+
+      function spawnFireworkBurst(xRatio = 0.5, yRatio = 0.35, count = 48) {
+        if (!fxCtx) initFxCanvas();
+        const cx = window.innerWidth * xRatio;
+        const cy = window.innerHeight * yRatio;
+        for (let i = 0; i < count; i++) {
+          const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.25;
+          const speed = 2.4 + Math.random() * 6.4;
+          fxParticles.push({
+            x: cx,
+            y: cy,
+            vx: Math.cos(angle) * speed,
+            vy: Math.sin(angle) * speed,
+            gravity: 0.08,
+            drag: 0.975,
+            size: 4 + Math.random() * 5,
+            color: FX_COLORS[Math.floor(Math.random() * FX_COLORS.length)],
+            shape: Math.random() > 0.45 ? 'circle' : 'rect',
+            rot: Math.random() * Math.PI * 2,
+            vRot: (Math.random() - 0.5) * 0.25,
+            life: 1,
+            decay: 0.012 + Math.random() * 0.014
+          });
+        }
+        startFxLoop();
+      }
+
+      function spawnConfettiCannons(countPerSide = 45) {
+        if (!fxCtx) initFxCanvas();
+        const h = window.innerHeight;
+        const w = window.innerWidth;
+        [-1, 1].forEach((side) => {
+          const startX = side === -1 ? 16 : w - 16;
+          const startY = h * 0.82;
+          for (let i = 0; i < countPerSide; i++) {
+            const baseAngle = side === -1 ? -Math.PI * 0.33 : -Math.PI * 0.67;
+            const angle = baseAngle + (Math.random() - 0.5) * 0.55;
+            const speed = 8 + Math.random() * 11;
+            fxParticles.push({
+              x: startX,
+              y: startY,
+              vx: Math.cos(angle) * speed,
+              vy: Math.sin(angle) * speed,
+              gravity: 0.22,
+              drag: 0.988,
+              size: 7 + Math.random() * 7,
+              color: FX_COLORS[Math.floor(Math.random() * FX_COLORS.length)],
+              shape: 'rect',
+              rot: Math.random() * Math.PI * 2,
+              vRot: (Math.random() - 0.5) * 0.3,
+              life: 1.25,
+              decay: 0.006 + Math.random() * 0.006
+            });
+          }
+        });
+        startFxLoop();
+      }
+
+      function spawnScreenFlash(color = 'rgba(251, 191, 36, 0.35)') {
+        const layer = document.getElementById('fx-layer');
+        if (!layer) return;
+        const el = document.createElement('div');
+        el.className = 'screen-flash';
+        el.style.background = `radial-gradient(circle, ${color} 0%, transparent 72%)`;
+        layer.appendChild(el);
+        setTimeout(() => el.remove(), 800);
+      }
+
+      function spawnEmojiRain(emojis = ['🎉', '🏆', '✨', '🔥', '🎊'], count = 18) {
+        const layer = document.getElementById('fx-layer');
+        if (!layer) return;
+        for (let i = 0; i < count; i++) {
+          const el = document.createElement('div');
+          el.className = 'confetti-piece text-2xl sm:text-3xl';
+          el.textContent = emojis[Math.floor(Math.random() * emojis.length)];
+          el.style.left = `${Math.random() * 94 + 3}%`;
+          el.style.animationDuration = `${2.2 + Math.random() * 2.1}s`;
+          el.style.animationDelay = `${Math.random() * 0.45}s`;
+          layer.appendChild(el);
+          setTimeout(() => el.remove(), 4800);
+        }
+      }
+
+      function spawnFlashBanner(title, subtitle = '', tone = 'amber') {
+        const layer = document.getElementById('fx-banner-layer');
+        if (!layer) return;
+        const styles = {
+          amber: 'from-amber-400 via-yellow-300 to-orange-400 text-slate-950 border-amber-100',
+          emerald: 'from-emerald-400 via-teal-300 to-cyan-400 text-slate-950 border-emerald-100',
+          cyan: 'from-cyan-400 via-sky-300 to-blue-400 text-slate-950 border-cyan-100'
+        };
+        const banner = document.createElement('div');
+        banner.className = `fx-banner-pop fixed top-20 left-1/2 px-6 py-3 rounded-2xl border-2 bg-gradient-to-r ${styles[tone] || styles.amber} shadow-2xl text-center max-w-[90vw]`;
+        banner.innerHTML = `
+          <div class="text-lg sm:text-2xl font-black leading-tight">${escapeHtml(title)}</div>
+          ${subtitle ? `<div class="text-xs sm:text-sm font-extrabold opacity-85 mt-0.5">${escapeHtml(subtitle)}</div>` : ''}
+        `;
+        layer.appendChild(banner);
+        setTimeout(() => banner.remove(), 2200);
+      }
+
+      function triggerScreenShake() {
+        const appEl = document.getElementById('app');
+        if (!appEl) return;
+        appEl.classList.remove('celebration-shake');
+        void appEl.offsetWidth;
+        appEl.classList.add('celebration-shake');
+        setTimeout(() => appEl.classList.remove('celebration-shake'), 600);
+      }
+
+      function clearCelebrationTimers() {
+        state.celebrationTimers.forEach(id => clearTimeout(id));
+        state.celebrationTimers = [];
+      }
+
+      function scheduleCelebration(fn, delay) {
+        const id = setTimeout(fn, delay);
+        state.celebrationTimers.push(id);
+      }
+
+      function triggerMegaCelebration(type, fx = {}) {
+        if (type === 'point-9pg') {
+          spawnFireworkBurst(0.25 + Math.random() * 0.5, 0.28 + Math.random() * 0.2, 34);
+          spawnFlashBanner(`+${fx.pts || 1} pt${(fx.pts || 1) > 1 ? 's' : ''} pour ${fx.playerName || 'Joueur'} !`, `${fx.score || 0} / 9 points`, 'cyan');
+          return;
+        }
+        if (type === '4als-step') {
+          spawnFireworkBurst(0.5, 0.32, 32 + (fx.streak || 1) * 10);
+          spawnFlashBanner(`🔥 ${fx.streak || 1} à la suite !`, fx.playerName || '', 'amber');
+          return;
+        }
+        if (type === 'point-faf') {
+          const pts = fx.pts || 1;
+          spawnFireworkBurst(0.3, 0.3, 28 + pts * 10);
+          if (pts >= 3) spawnFireworkBurst(0.7, 0.3, 40);
+          spawnFlashBanner(`+${pts} pt${pts > 1 ? 's' : ''} pour ${fx.playerName || 'Finaliste'} !`, `${fx.score || 0} / ${fx.targetScore || 12} points`, 'amber');
+          return;
+        }
+
+        // Méga célébrations XXL (qualification 9PG, 4 à la suite, finalistes, champion Face-à-Face, feu manuel)
+        clearCelebrationTimers();
+        triggerScreenShake();
+        spawnScreenFlash(type.includes('9pg') ? 'rgba(52, 211, 153, 0.4)' : 'rgba(251, 191, 36, 0.45)');
+        spawnConfettiCannons(55);
+        spawnEmojiRain(
+          type === 'faf-victory'
+            ? ['🏆', '👑', '🎉', '🎆', '✨', '🥂']
+            : type === '4als-win'
+              ? ['🔥', '4️⃣', '🏆', '🎉', '⚡', '✨']
+              : ['🎉', '✅', '🏆', '🎆', '✨'],
+          24
+        );
+        const waves = type === 'faf-victory' ? 7 : 5;
+        for (let i = 0; i < waves; i++) {
+          scheduleCelebration(() => {
+            spawnFireworkBurst(0.18 + Math.random() * 0.64, 0.18 + Math.random() * 0.38, 56);
+            if (i === 2 || i === 5) spawnConfettiCannons(40);
+          }, i * 380);
+        }
+      }
+
+      function triggerMoreParty() {
+        if (state.view === 'host' && state.room) {
+          triggerRoomFx('manual-party');
+          broadcastState();
+        } else {
+          sfx.qualified();
+          triggerMegaCelebration('manual-party');
+        }
+      }
+
       function closeModal() {
         const modal = document.getElementById('modal-container');
         if (!modal) return;
@@ -969,8 +671,8 @@
       function openQrModal(code) {
         const modal = document.getElementById('modal-container');
         if (!modal || !code) return;
-        modal.dataset.modalType = 'qr';
         const joinUrl = getJoinUrl(code);
+        modal.dataset.modalType = 'qr';
         modal.innerHTML = `
           <div class="pop-in glass-panel rounded-3xl p-6 sm:p-8 w-full max-w-sm border border-cyan-400/40 text-center">
             <div class="text-xs font-black uppercase tracking-widest text-cyan-300 mb-1">QR Code du salon</div>
@@ -1003,217 +705,6 @@
         document.getElementById('qr-close-btn').onclick = closeModal;
       }
 
-      function openQualifiedModal(eventInfo) {
-        const modal = document.getElementById('modal-container');
-        if (!modal || !eventInfo) return;
-        const isMe = state.view === 'player' && eventInfo.playerId === state.playerId;
-        modal.dataset.modalType = '9pg-qualified';
-        modal.innerHTML = `
-          <div class="sunburst-rays sunburst-rays-emerald"></div>
-          <div class="relative z-10 pop-in winner-glow glass-panel rounded-3xl p-7 sm:p-9 w-full max-w-md border-2 border-emerald-400 bg-gradient-to-b from-emerald-950/90 via-slate-950/90 to-amber-950/75 text-center shadow-[0_0_80px_rgba(52,211,153,0.45)]">
-            <div class="trophy-party text-6xl sm:text-7xl mb-2">🎟️🏆✨</div>
-            <div class="badge-party inline-block px-4 py-1 rounded-full bg-emerald-400/25 border border-emerald-300/70 text-emerald-200 text-xs font-black uppercase tracking-widest mb-3">
-              ${eventInfo.roundFinished ? 'Manche 9PG Terminée • Bouquet Final !' : '9 Points Gagnants • Ticket Validé !'}
-            </div>
-            <div class="text-4xl sm:text-5xl font-black text-transparent bg-clip-text bg-gradient-to-r from-emerald-300 via-yellow-200 to-amber-300 mb-2">
-              QUALIFIÉ #${eventInfo.rank || 1} !
-            </div>
-            <div class="text-2xl sm:text-3xl font-black text-white mb-2">
-              ${escapeHtml(eventInfo.playerName)}
-            </div>
-            <p class="text-sm font-bold text-emerald-200 mb-6">
-              ${isMe
-                ? '🔥 INCROYABLE ! Vous décrochez votre place pour le 4 à la suite !'
-                : eventInfo.roundFinished
-                  ? '🎊 Tous les qualifiés sont connus — direction le 4 à la suite !'
-                  : `Direction le 4 à la suite avec 9 points au compteur !`}
-            </p>
-            <div class="flex flex-col gap-2.5">
-              <button id="qual-party-more" class="w-full py-3 rounded-2xl bg-gradient-to-r from-amber-400 via-yellow-300 to-emerald-400 hover:brightness-110 text-slate-950 font-black text-sm shadow-lg transition">
-                🎆 ENCORE DES FEUX D'ARTIFICE !
-              </button>
-              ${state.view === 'host' && eventInfo.roundFinished ? `
-                <button id="qual-go-4als" class="w-full py-3.5 rounded-2xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-black text-base transition">
-                  Passer au 4 à la suite →
-                </button>
-              ` : ''}
-              <button id="qual-close-btn" class="w-full py-3 rounded-2xl bg-slate-800/90 hover:bg-slate-700 text-white font-bold transition">
-                Continuer la partie
-              </button>
-            </div>
-          </div>
-        `;
-        modal.classList.remove('hidden');
-        modal.classList.add('flex');
-        document.getElementById('qual-party-more').onclick = () => {
-          if (state.view === 'host') {
-            triggerRoomFx('manual-party');
-            broadcastState();
-          } else {
-            sfx.qualified();
-            triggerMegaCelebration('9pg-qualified');
-          }
-        };
-        const go4 = document.getElementById('qual-go-4als');
-        if (go4) {
-          go4.onclick = () => {
-            closeModal();
-            switchRound('4als');
-          };
-        }
-        document.getElementById('qual-close-btn').onclick = closeModal;
-      }
-
-      function open4AlsFinalistsModal(finalists = []) {
-        const modal = document.getElementById('modal-container');
-        if (!modal) return;
-        modal.dataset.modalType = '4als-finalists';
-        modal.innerHTML = `
-          <div class="sunburst-rays"></div>
-          <div class="relative z-10 pop-in winner-glow glass-panel rounded-3xl p-7 sm:p-9 w-full max-w-md border-2 border-cyan-300 bg-gradient-to-b from-cyan-950/90 via-slate-950/92 to-amber-950/75 text-center shadow-[0_0_95px_rgba(56,189,248,0.55)]">
-            <div class="trophy-party text-6xl sm:text-7xl mb-2">⚔️🏆🎆</div>
-            <div class="badge-party inline-block px-4 py-1 rounded-full bg-cyan-400/25 border border-cyan-300 text-cyan-200 text-xs font-black uppercase tracking-widest mb-3">
-              Fin du 4 à la suite • Place à la Finale !
-            </div>
-            <div class="text-3xl sm:text-4xl font-black text-transparent bg-clip-text bg-gradient-to-r from-cyan-300 via-amber-200 to-yellow-400 mb-4">
-              LES 2 FINALISTES !
-            </div>
-            <div class="space-y-2.5 mb-6">
-              ${finalists.map(f => `
-                <div class="px-4 py-3 rounded-2xl bg-amber-400/15 border border-amber-300/60 flex items-center justify-between">
-                  <span class="text-xl font-black text-white">★ ${escapeHtml(f.name)}</span>
-                  <span class="text-xs font-black px-2.5 py-1 rounded-full bg-amber-400 text-slate-950">Record ${f.best4als || 0}/4</span>
-                </div>
-              `).join('')}
-            </div>
-            <div class="flex flex-col gap-2.5">
-              <button id="fin-party-more" class="w-full py-3 rounded-2xl bg-gradient-to-r from-amber-400 via-yellow-300 to-cyan-300 hover:brightness-110 text-slate-950 font-black text-sm shadow-lg transition">
-                🎆 ENCORE DES FEUX D'ARTIFICE !
-              </button>
-              ${state.view === 'host' ? `
-                <button id="fin-go-faf" class="w-full py-3.5 rounded-2xl bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-base transition">
-                  Lancer le Face-à-Face →
-                </button>
-              ` : ''}
-              <button id="fin-close-btn" class="w-full py-3 rounded-2xl bg-slate-800/90 hover:bg-slate-700 text-white font-bold transition">
-                Fermer
-              </button>
-            </div>
-          </div>
-        `;
-        modal.classList.remove('hidden');
-        modal.classList.add('flex');
-        document.getElementById('fin-party-more').onclick = () => {
-          if (state.view === 'host') {
-            triggerRoomFx('manual-party');
-            broadcastState();
-          } else {
-            sfx.fourInARow();
-            triggerMegaCelebration('4als-finalists');
-          }
-        };
-        const goFaf = document.getElementById('fin-go-faf');
-        if (goFaf) {
-          goFaf.onclick = () => {
-            closeModal();
-            switchRound('faf');
-          };
-        }
-        document.getElementById('fin-close-btn').onclick = closeModal;
-      }
-
-      function openVictoryModal(winnerName, score, targetScore = 12) {
-        const modal = document.getElementById('modal-container');
-        if (!modal) return;
-        modal.dataset.modalType = 'victory';
-        modal.innerHTML = `
-          <div class="sunburst-rays"></div>
-          <div class="relative z-10 pop-in winner-glow glass-panel rounded-3xl p-7 sm:p-9 w-full max-w-md border-2 border-amber-300 bg-gradient-to-b from-amber-950/90 via-slate-950/92 to-yellow-950/75 text-center shadow-[0_0_95px_rgba(251,191,36,0.55)]">
-            <div class="trophy-party text-7xl mb-2">👑🏆👑</div>
-            <div class="badge-party inline-block px-4 py-1 rounded-full bg-amber-400/25 border border-amber-300 text-amber-200 text-xs font-black uppercase tracking-widest mb-3">
-              ⭐ Grand Champion QPUC Live ⭐
-            </div>
-            <div class="text-4xl sm:text-5xl font-black text-transparent bg-clip-text bg-gradient-to-r from-amber-200 via-yellow-300 to-orange-400 mb-2 leading-tight">
-              ${escapeHtml(winnerName)}
-            </div>
-            <div class="text-xl font-black text-cyan-300 mb-2">
-              VICTOIRE ${score} / ${targetScore} POINTS !
-            </div>
-            <p class="text-sm font-bold text-amber-100/90 mb-6">
-              🎉 Standing ovation sur le plateau ! Un titre amplement mérité ! 🥂
-            </p>
-            <div class="flex flex-col gap-2.5">
-              <button id="victory-party-more" class="w-full py-3.5 rounded-2xl bg-gradient-to-r from-amber-400 via-yellow-300 to-orange-400 hover:brightness-110 text-slate-950 font-black text-base shadow-lg transition">
-                🎆 ENCORE DES FEUX D'ARTIFICE !
-              </button>
-              <button id="victory-close-btn" class="w-full py-3 rounded-2xl bg-slate-800/90 hover:bg-slate-700 text-white font-bold transition">
-                Continuer
-              </button>
-            </div>
-          </div>
-        `;
-        modal.classList.remove('hidden');
-        modal.classList.add('flex');
-        document.getElementById('victory-party-more').onclick = () => {
-          if (state.view === 'host') {
-            triggerRoomFx('manual-party');
-            broadcastState();
-          } else {
-            sfx.victory();
-            triggerMegaCelebration('faf-victory');
-          }
-        };
-        document.getElementById('victory-close-btn').onclick = closeModal;
-      }
-
-      function open4AlsCelebrationModal(playerName, remainingMs) {
-        const modal = document.getElementById('modal-container');
-        if (!modal) return;
-        const remSec = ((remainingMs ?? 0) / 1000).toFixed(1);
-        modal.dataset.modalType = '4als-win';
-        modal.innerHTML = `
-          <div class="sunburst-rays"></div>
-          <div class="relative z-10 pop-in winner-glow glass-panel rounded-3xl p-7 sm:p-9 w-full max-w-md border-2 border-amber-400 bg-gradient-to-b from-amber-950/90 via-slate-950/92 to-emerald-950/75 text-center shadow-[0_0_90px_rgba(251,191,36,0.5)]">
-            <div class="trophy-party text-6xl sm:text-7xl mb-2">🔥🏆🎉</div>
-            <div class="badge-party inline-block px-4 py-1 rounded-full bg-amber-400/25 border border-amber-300/70 text-amber-200 text-xs font-black uppercase tracking-widest mb-3">
-              Manche Terminée • Sans-Faute !
-            </div>
-            <div class="text-4xl sm:text-5xl font-black text-transparent bg-clip-text bg-gradient-to-r from-amber-300 via-yellow-200 to-emerald-300 mb-2">
-              4 À LA SUITE !
-            </div>
-            <div class="text-2xl sm:text-3xl font-black text-white mb-4">${escapeHtml(playerName)}</div>
-            <div class="flex justify-center gap-2.5 mb-5">
-              ${[1, 2, 3, 4].map(n => `
-                <div class="w-12 h-12 rounded-2xl bg-gradient-to-b from-amber-300 to-amber-500 border-2 border-white text-slate-950 font-black text-2xl flex items-center justify-center shadow-xl">
-                  ${n}
-                </div>
-              `).join('')}
-            </div>
-            <p class="text-sm font-bold text-cyan-300 mb-6">⏱️ Chrono stoppé avec ${remSec}s restantes — c'est terminé !</p>
-            <div class="flex flex-col gap-2.5">
-              <button id="4als-party-more" class="w-full py-3.5 rounded-2xl bg-gradient-to-r from-amber-400 via-yellow-300 to-emerald-400 hover:brightness-110 text-slate-950 font-black text-base shadow-lg transition">
-                🎆 ENCORE DES CONFETTIS !
-              </button>
-              <button id="4als-win-close-btn" class="w-full py-3 rounded-2xl bg-slate-800/90 hover:bg-slate-700 text-white font-bold transition">
-                Super ! Continuer
-              </button>
-            </div>
-          </div>
-        `;
-        modal.classList.remove('hidden');
-        modal.classList.add('flex');
-        document.getElementById('4als-party-more').onclick = () => {
-          if (state.view === 'host') {
-            triggerRoomFx('manual-party');
-            broadcastState();
-          } else {
-            sfx.fourInARow();
-            triggerMegaCelebration('4als-win');
-          }
-        };
-        document.getElementById('4als-win-close-btn').onclick = closeModal;
-      }
-
       function renderInlineQrCode(code) {
         const target = document.getElementById('inline-qr-target');
         if (!target || !code || typeof QRCode === 'undefined') return;
@@ -1228,16 +719,159 @@
         });
       }
 
+      function openQualifiedModal(fx) {
+        const modal = document.getElementById('modal-container');
+        if (!modal) return;
+        modal.dataset.modalType = '9pg-qualified';
+        modal.innerHTML = `
+          <div class="sunburst-rays sunburst-rays-emerald"></div>
+          <div class="pop-in relative z-10 glass-panel rounded-3xl p-7 sm:p-9 w-full max-w-md border-2 border-emerald-400 text-center shadow-2xl space-y-4">
+            <div class="text-6xl trophy-party">🏆</div>
+            <div class="inline-block px-4 py-1 rounded-full bg-emerald-500/25 border border-emerald-300 text-emerald-200 text-xs font-black uppercase tracking-widest badge-party">
+              Qualifié #${fx.rank || 1} • 9 points gagnants
+            </div>
+            <div class="text-4xl sm:text-5xl font-black text-white">${escapeHtml(fx.playerName || 'Joueur')}</div>
+            <p class="text-sm font-bold text-emerald-200">
+              ${fx.roundFinished ? 'Tous les qualifiés sont connus ! Place au 4 à la suite !' : 'Direction la manche du 4 à la suite !'}
+            </p>
+            <div class="flex flex-col gap-2.5 pt-2">
+              <button id="modal-more-party" class="w-full py-3 rounded-2xl bg-gradient-to-r from-amber-400 to-pink-500 hover:brightness-110 text-slate-950 font-black transition">
+                🎆 Encore des feux d'artifice !
+              </button>
+              ${state.view === 'host' && fx.roundFinished ? `
+                <button id="modal-go-4als" class="w-full py-3.5 rounded-2xl bg-emerald-400 hover:bg-emerald-300 text-slate-950 font-black text-lg transition">
+                  Passer au 4 à la suite →
+                </button>
+              ` : ''}
+              <button id="modal-close-btn" class="w-full py-3 rounded-2xl bg-slate-800 hover:bg-slate-700 text-white font-bold transition">
+                Continuer
+              </button>
+            </div>
+          </div>
+        `;
+        modal.classList.remove('hidden');
+        modal.classList.add('flex');
+        document.getElementById('modal-more-party').onclick = triggerMoreParty;
+        const go4 = document.getElementById('modal-go-4als');
+        if (go4) go4.onclick = () => { closeModal(); switchRound('4als'); };
+        document.getElementById('modal-close-btn').onclick = closeModal;
+      }
+
+      function open4AlsCelebrationModal(playerName, remainingMs) {
+        const modal = document.getElementById('modal-container');
+        if (!modal) return;
+        modal.dataset.modalType = '4als-win';
+        modal.innerHTML = `
+          <div class="sunburst-rays"></div>
+          <div class="pop-in winner-glow relative z-10 glass-panel rounded-3xl p-7 sm:p-9 w-full max-w-md border-2 border-amber-400 text-center space-y-4">
+            <div class="text-6xl trophy-party">🔥🏆🔥</div>
+            <div class="inline-block px-4 py-1 rounded-full bg-amber-400/25 border border-amber-300 text-amber-200 text-xs font-black uppercase tracking-widest badge-party">
+              Sans-faute • 4 à la suite !
+            </div>
+            <div class="text-4xl sm:text-5xl font-black text-white">${escapeHtml(playerName)}</div>
+            <div class="flex justify-center gap-2">
+              ${[1, 2, 3, 4].map(n => `
+                <div class="w-12 h-12 rounded-2xl bg-gradient-to-b from-amber-300 to-amber-500 text-slate-950 font-black text-2xl flex items-center justify-center shadow-lg">${n}</div>
+              `).join('')}
+            </div>
+            <p class="text-sm font-bold text-cyan-200">Chrono stoppé avec ${((remainingMs ?? 0) / 1000).toFixed(1)}s restantes !</p>
+            <div class="flex flex-col gap-2.5 pt-2">
+              <button id="modal-more-party" class="w-full py-3 rounded-2xl bg-gradient-to-r from-amber-400 to-pink-500 hover:brightness-110 text-slate-950 font-black transition">
+                🎆 Encore des feux d'artifice !
+              </button>
+              <button id="modal-close-btn" class="w-full py-3 rounded-2xl bg-slate-800 hover:bg-slate-700 text-white font-bold transition">
+                Continuer
+              </button>
+            </div>
+          </div>
+        `;
+        modal.classList.remove('hidden');
+        modal.classList.add('flex');
+        document.getElementById('modal-more-party').onclick = triggerMoreParty;
+        document.getElementById('modal-close-btn').onclick = closeModal;
+      }
+
+      function open4AlsFinalistsModal(finalists) {
+        const modal = document.getElementById('modal-container');
+        if (!modal) return;
+        modal.dataset.modalType = '4als-finalists';
+        modal.innerHTML = `
+          <div class="sunburst-rays"></div>
+          <div class="pop-in winner-glow relative z-10 glass-panel rounded-3xl p-7 sm:p-9 w-full max-w-md border-2 border-cyan-400 text-center space-y-5">
+            <div class="text-6xl trophy-party">⚡🥊⚡</div>
+            <div class="text-xs font-black uppercase tracking-widest text-cyan-300">Les 2 Finalistes du Face-à-Face</div>
+            <div class="space-y-3">
+              ${(finalists || []).map((p, i) => `
+                <div class="p-4 rounded-2xl bg-slate-950/75 border border-amber-400/50 flex items-center justify-between">
+                  <span class="text-xl font-black text-white">#${i + 1} ${escapeHtml(p.name)}</span>
+                  <span class="px-3 py-1 rounded-full bg-amber-400/20 text-amber-300 text-xs font-black">Record : ${p.best4als || 0}/4</span>
+                </div>
+              `).join('')}
+            </div>
+            <div class="flex flex-col gap-2.5">
+              <button id="modal-more-party" class="w-full py-3 rounded-2xl bg-gradient-to-r from-amber-400 to-pink-500 hover:brightness-110 text-slate-950 font-black transition">
+                🎆 Encore des feux d'artifice !
+              </button>
+              ${state.view === 'host' ? `
+                <button id="modal-go-faf" class="w-full py-3.5 rounded-2xl bg-cyan-400 hover:bg-cyan-300 text-slate-950 font-black text-lg transition">
+                  Lancer le Face-à-Face →
+                </button>
+              ` : ''}
+              <button id="modal-close-btn" class="w-full py-3 rounded-2xl bg-slate-800 hover:bg-slate-700 text-white font-bold transition">
+                Fermer
+              </button>
+            </div>
+          </div>
+        `;
+        modal.classList.remove('hidden');
+        modal.classList.add('flex');
+        document.getElementById('modal-more-party').onclick = triggerMoreParty;
+        const goFaf = document.getElementById('modal-go-faf');
+        if (goFaf) goFaf.onclick = () => { closeModal(); switchRound('faf'); };
+        document.getElementById('modal-close-btn').onclick = closeModal;
+      }
+
+      function openVictoryModal(winnerName, score, targetScore = 12) {
+        const modal = document.getElementById('modal-container');
+        if (!modal) return;
+        modal.dataset.modalType = 'faf-victory';
+        modal.innerHTML = `
+          <div class="sunburst-rays"></div>
+          <div class="pop-in winner-glow relative z-10 glass-panel rounded-3xl p-8 w-full max-w-md border-2 border-amber-400 text-center space-y-4">
+            <div class="text-7xl trophy-party">👑</div>
+            <div class="inline-block px-4 py-1 rounded-full bg-amber-400/25 border border-amber-300 text-amber-200 text-xs font-black uppercase tracking-widest badge-party">
+              Champion de la partie !
+            </div>
+            <div class="text-4xl sm:text-5xl font-black text-white">${escapeHtml(winnerName)}</div>
+            <div class="text-xl font-black text-cyan-300">${score} / ${targetScore} points en Face-à-Face</div>
+            <div class="flex flex-col gap-2.5 pt-2">
+              <button id="modal-more-party" class="w-full py-3.5 rounded-2xl bg-gradient-to-r from-amber-400 via-yellow-300 to-pink-500 hover:brightness-110 text-slate-950 font-black transition">
+                🎆 Encore des feux d'artifice !
+              </button>
+              <button id="victory-close-btn" class="w-full py-3 rounded-2xl bg-slate-800 hover:bg-slate-700 text-white font-bold transition">
+                Continuer
+              </button>
+            </div>
+          </div>
+        `;
+        modal.classList.remove('hidden');
+        modal.classList.add('flex');
+        document.getElementById('modal-more-party').onclick = triggerMoreParty;
+        document.getElementById('victory-close-btn').onclick = closeModal;
+      }
+
       // =========================================================================
-      // 4. MODÈLE DE DONNÉES & RÉSEAU PEERJS (WEBRTC)
+      // 4. MODÈLE DE DONNÉES & RÉSEAU TEMPS RÉEL (MQTT OVER WSS)
       // =========================================================================
-      function createInitialRoomData(code) {
+      function createInitialRoomData(code, hostSessionId) {
         return {
           code,
+          hostSessionId: hostSessionId || generateClientId('hs'),
+          stateSeq: 1,
           createdAt: Date.now(),
           round: '9pg', // '9pg' | '4als' | 'faf'
           fxEvent: null, // Événement de célébration synchronisé sur tous les écrans
-          players: [],  // [{ id, name, score9pg, best4als, scoreFaf, online, joinedAt }]
+          players: [],  // [{ id, name, score9pg, best4als, scoreFaf, online, joinedAt, lastSeen }]
           ninePG: {
             questionValue: 1,
             activeBuzzerId: null,
@@ -1276,6 +910,38 @@
         };
       }
 
+      // Charge le CDN de secours (jsDelivr) si unpkg n'a pas répondu
+      function ensureMqttLoaded() {
+        if (typeof mqtt !== 'undefined') return Promise.resolve(true);
+        return new Promise((resolve) => {
+          const script = document.createElement('script');
+          script.src = 'https://cdn.jsdelivr.net/npm/mqtt/dist/mqtt.min.js';
+          script.onload = () => resolve(typeof mqtt !== 'undefined');
+          script.onerror = () => resolve(false);
+          document.head.appendChild(script);
+        });
+      }
+
+      function safeParseJson(payload) {
+        try {
+          const text = typeof payload === 'string' ? payload : payload.toString('utf8');
+          if (!text) return null;
+          return JSON.parse(text);
+        } catch (e) {
+          return null;
+        }
+      }
+
+      function publishJson(client, topic, obj, options = { qos: 0, retain: false }) {
+        if (!client || !client.connected) return false;
+        try {
+          client.publish(topic, JSON.stringify(obj), options);
+          return true;
+        } catch (e) {
+          return false;
+        }
+      }
+
       function triggerRoomFx(type, meta = {}) {
         if (!state.room) return;
         state.room.fxEvent = {
@@ -1288,21 +954,14 @@
 
       function broadcastState() {
         if (state.view !== 'host' || !state.room) return;
+        state.room.stateSeq = (state.room.stateSeq || 0) + 1;
         saveHostRoom(state.room);
         const payload = {
           type: 'STATE_UPDATE',
           room: state.room,
           serverNow: Date.now()
         };
-        state.hostConnections.forEach((conn, pid) => {
-          if (conn && conn.open) {
-            try {
-              conn.send(payload);
-            } catch (e) {
-              console.warn('Erreur envoi vers', pid, e);
-            }
-          }
-        });
+        publishJson(state.mqttClient, `${getTopicBase(state.roomCode)}/state`, payload, { qos: 0, retain: true });
         handleRoomSideEffects(state.room);
         render();
       }
@@ -1393,205 +1052,264 @@
         }
       }
 
-      // Nettoyage complet de l'instance PeerJS et des connexions actives
-      function destroyPeer() {
+      // Nettoyage complet des connexions MQTT & timers réseau
+      function cleanupNetwork() {
         if (state.connectTimeoutId) {
           clearTimeout(state.connectTimeoutId);
           state.connectTimeoutId = null;
         }
-        state.hostConnections.forEach(conn => {
-          try { conn.close(); } catch (e) {}
-        });
-        state.hostConnections.clear();
-        if (state.playerConn) {
-          try { state.playerConn.close(); } catch (e) {}
-          state.playerConn = null;
+        if (state.heartbeatIntervalId) {
+          clearInterval(state.heartbeatIntervalId);
+          state.heartbeatIntervalId = null;
         }
-        if (state.peer) {
-          try { state.peer.destroy(); } catch (e) {}
-          state.peer = null;
+        state.probeClients.forEach(c => {
+          try { c.end(true); } catch (e) {}
+        });
+        state.probeClients = [];
+        if (state.mqttClient) {
+          try { state.mqttClient.end(true); } catch (e) {}
+          state.mqttClient = null;
         }
       }
 
-      // --- CRÉATION SALLE ANIMATEUR ---
-      function startHostPeer(requestedCode = null, attempt = 0, restoredRoom = null) {
-        if (typeof Peer === 'undefined') {
-          showToast('Bibliothèque réseau (PeerJS) indisponible.', 'error');
+      // --- CRÉATION SALLE ANIMATEUR (MULTI-BROKER AUTO-FAILOVER) ---
+      async function startHostNetwork(requestedCode = null, restoredRoom = null, preferredBrokerIdx = null) {
+        const ok = await ensureMqttLoaded();
+        if (!ok) {
+          showToast('Bibliothèque réseau temps réel indisponible.', 'error');
           state.isBusy = false;
           render();
           return;
         }
-        destroyPeer();
+
+        cleanupNetwork();
         const code = requestedCode || generateRoomCode();
         state.isBusy = true;
         state.connectionStatus = 'connecting';
         render();
 
-        let peer;
-        try {
-          peer = new Peer(PEER_PREFIX + code, PEER_CONFIG);
-        } catch (err) {
-          console.error('Erreur instanciation Peer:', err);
-          state.isBusy = false;
-          state.connectionStatus = 'disconnected';
-          showToast('Erreur réseau lors de la création du salon.', 'error');
-          render();
-          return;
-        }
-        state.peer = peer;
+        const brokersToTry = preferredBrokerIdx !== null && MQTT_BROKERS[preferredBrokerIdx]
+          ? [MQTT_BROKERS[preferredBrokerIdx], ...MQTT_BROKERS.filter(b => b.id !== preferredBrokerIdx)]
+          : MQTT_BROKERS;
 
-        // Sécurité si le serveur de signalisation PeerJS ne répond pas
+        let settled = false;
+
         state.connectTimeoutId = setTimeout(() => {
-          if (state.isBusy && state.view !== 'host') {
-            destroyPeer();
+          if (!settled) {
+            settled = true;
+            cleanupNetwork();
             state.isBusy = false;
             state.connectionStatus = 'disconnected';
-            showToast('Serveur réseau trop lent à répondre. Réessayez.', 'error');
+            showToast('Impossible de joindre les serveurs temps réel. Vérifiez votre connexion.', 'error');
             render();
           }
         }, CONNECT_TIMEOUT_MS);
 
-        peer.on('open', () => {
-          if (state.connectTimeoutId) {
-            clearTimeout(state.connectTimeoutId);
-            state.connectTimeoutId = null;
-          }
-          state.isBusy = false;
-          state.roomCode = code;
-          state.view = 'host';
-          state.connectionStatus = 'connected';
-          if (restoredRoom && restoredRoom.code === code) {
-            state.room = restoredRoom;
-            // Marque les joueurs hors-ligne le temps qu'ils se reconnectent
-            (state.room.players || []).forEach(p => { p.online = false; });
-          } else {
-            state.room = createInitialRoomData(code);
-          }
-          saveSession({ role: 'host', roomCode: code });
-          saveHostRoom(state.room);
-          showToast(`Salle ${code} prête !`, 'success');
-          render();
-          if (!restoredRoom) openQrModal(code);
-        });
-
-        peer.on('connection', (conn) => {
-          setupHostIncomingConnection(conn);
-        });
-
-        peer.on('error', (err) => {
-          console.error('Erreur Peer Animateur:', err);
-          if (state.connectTimeoutId) {
-            clearTimeout(state.connectTimeoutId);
-            state.connectTimeoutId = null;
-          }
-          if (err.type === 'unavailable-id' && !requestedCode && attempt < 5) {
-            startHostPeer(null, attempt + 1, null);
+        // On met en course les 3 brokers WSS : le premier connecté (y compris port 443) gagne !
+        brokersToTry.forEach((broker) => {
+          let client;
+          try {
+            client = mqtt.connect(broker.url, {
+              clientId: generateClientId('h'),
+              clean: true,
+              keepalive: 25,
+              connectTimeout: 6000,
+              reconnectPeriod: 1500,
+              protocolVersion: 4
+            });
+          } catch (e) {
             return;
           }
-          state.isBusy = false;
-          if (state.view !== 'host') {
-            showToast('Impossible de créer le salon réseau. Réessayez.', 'error');
-            state.connectionStatus = 'disconnected';
-          } else {
-            showToast('Signalisation réseau interrompue.', 'warn');
-          }
-          render();
-        });
+          state.probeClients.push(client);
 
-        peer.on('disconnected', () => {
-          if (state.peer && !state.peer.destroyed) {
-            try { state.peer.reconnect(); } catch (e) {}
-          }
-        });
-      }
-
-      function setupHostIncomingConnection(conn) {
-        let boundPlayerId = null;
-
-        conn.on('data', (msg) => {
-          if (!msg || typeof msg !== 'object' || !state.room) return;
-
-          if (msg.type === 'JOIN') {
-            const name = String(msg.name || '').trim().slice(0, 20);
-            const pid = msg.playerId || generatePlayerId();
-            if (!name) {
-              conn.send({ type: 'JOIN_REJECTED', reason: 'Prénom requis.' });
-              return;
-            }
-            const existing = state.room.players.find(p => p.id === pid);
-            if (existing) {
-              existing.name = name;
-              existing.online = true;
-              boundPlayerId = existing.id;
-              state.hostConnections.set(existing.id, conn);
-              conn.send({
-                type: 'JOIN_ACCEPTED',
-                playerId: existing.id,
-                room: state.room,
-                serverNow: Date.now()
-              });
-              showToast(`${name} s'est reconnecté.`, 'info');
+          client.on('connect', () => {
+            if (settled) {
+              if (state.mqttClient !== client) {
+                try { client.end(true); } catch (e) {}
+                return;
+              }
+              // Reconnexion automatique de l'Animateur après coupure brève
+              state.connectionStatus = 'connected';
+              client.subscribe(`${getTopicBase(code)}/to-host`, { qos: 0 });
               broadcastState();
               return;
             }
-            if (state.room.players.length >= 4) {
-              conn.send({ type: 'JOIN_REJECTED', reason: 'Cette salle est complète (4 joueurs max).' });
-              return;
+
+            settled = true;
+            if (state.connectTimeoutId) {
+              clearTimeout(state.connectTimeoutId);
+              state.connectTimeoutId = null;
             }
-            const newPlayer = {
-              id: pid,
-              name,
-              score9pg: 0,
-              best4als: 0,
-              scoreFaf: 0,
-              online: true,
-              joinedAt: Date.now()
-            };
-            state.room.players.push(newPlayer);
-            boundPlayerId = pid;
-            state.hostConnections.set(pid, conn);
-            conn.send({
-              type: 'JOIN_ACCEPTED',
-              playerId: pid,
-              room: state.room,
-              serverNow: Date.now()
+
+            // Ferme les autres brokers en attente
+            state.probeClients.forEach(c => {
+              if (c !== client) {
+                try { c.end(true); } catch (e) {}
+              }
             });
-            showToast(`${name} a rejoint la partie !`, 'success');
+            state.probeClients = [];
+            state.mqttClient = client;
+            state.brokerIndex = broker.id;
+            state.isBusy = false;
+            state.roomCode = code;
+            state.view = 'host';
+            state.connectionStatus = 'connected';
+
+            if (restoredRoom && restoredRoom.code === code) {
+              state.room = restoredRoom;
+              state.hostSessionId = restoredRoom.hostSessionId || generateClientId('hs');
+              state.room.hostSessionId = state.hostSessionId;
+              (state.room.players || []).forEach(p => { p.online = false; });
+            } else {
+              state.hostSessionId = generateClientId('hs');
+              state.room = createInitialRoomData(code, state.hostSessionId);
+            }
+
+            client.subscribe(`${getTopicBase(code)}/to-host`, { qos: 0 });
+
+            client.on('message', (topic, payload) => {
+              const msg = safeParseJson(payload);
+              if (msg) handleHostMessage(msg);
+            });
+
+            client.on('offline', () => {
+              if (state.mqttClient === client && state.view === 'host') {
+                state.connectionStatus = 'disconnected';
+                render();
+              }
+            });
+
+            // Vérification périodique des joueurs inactifs (heartbeat > 22s => hors-ligne)
+            state.heartbeatIntervalId = setInterval(() => {
+              if (!state.room || state.view !== 'host') return;
+              const now = Date.now();
+              let changed = false;
+              (state.room.players || []).forEach(p => {
+                if (p.online && p.lastSeen && (now - p.lastSeen > 22000)) {
+                  p.online = false;
+                  changed = true;
+                }
+              });
+              if (changed) broadcastState();
+            }, 6000);
+
+            saveSession({ role: 'host', roomCode: code, brokerIndex: broker.id });
+            broadcastState();
+            showToast(`Salle ${code} prête (${broker.name}) !`, 'success');
+            if (!restoredRoom) openQrModal(code);
+          });
+
+          client.on('error', () => {
+            if (!settled) {
+              try { client.end(true); } catch (e) {}
+            }
+          });
+        });
+      }
+
+      function handleHostMessage(msg) {
+        if (!msg || typeof msg !== 'object' || !state.room) return;
+        const pid = msg.playerId;
+        const now = Date.now();
+
+        if (msg.type === 'JOIN') {
+          const name = String(msg.name || '').trim().slice(0, 20);
+          if (!pid || !name) {
+            if (pid) {
+              publishJson(state.mqttClient, `${getTopicBase(state.roomCode)}/to-player/${pid}`, {
+                type: 'JOIN_REJECTED',
+                reason: 'Prénom requis.'
+              });
+            }
+            return;
+          }
+
+          const existing = state.room.players.find(p => p.id === pid);
+          if (existing) {
+            const wasOffline = !existing.online;
+            existing.name = name;
+            existing.online = true;
+            existing.lastSeen = now;
+            publishJson(state.mqttClient, `${getTopicBase(state.roomCode)}/to-player/${pid}`, {
+              type: 'JOIN_ACCEPTED',
+              playerId: existing.id,
+              room: state.room,
+              serverNow: now
+            });
+            if (wasOffline) showToast(`${name} est de retour en ligne.`, 'info');
             broadcastState();
             return;
           }
 
-          if (msg.type === 'BUZZ_9PG' && boundPlayerId) {
-            handleHostBuzz9PG(boundPlayerId);
-          } else if (msg.type === 'BUZZ_FAF' && boundPlayerId) {
-            handleHostBuzzFaf(boundPlayerId);
+          if (state.room.players.length >= 4) {
+            publishJson(state.mqttClient, `${getTopicBase(state.roomCode)}/to-player/${pid}`, {
+              type: 'JOIN_REJECTED',
+              reason: 'Cette salle est complète (4 joueurs max).'
+            });
+            return;
           }
-        });
 
-        const handleDisconnect = () => {
-          if (boundPlayerId && state.room) {
-            if (state.hostConnections.get(boundPlayerId) === conn) {
-              state.hostConnections.delete(boundPlayerId);
-              const p = state.room.players.find(pl => pl.id === boundPlayerId);
-              if (p) {
-                p.online = false;
-                broadcastState();
-              }
-            }
+          const newPlayer = {
+            id: pid,
+            name,
+            score9pg: 0,
+            best4als: 0,
+            scoreFaf: 0,
+            online: true,
+            joinedAt: now,
+            lastSeen: now
+          };
+          state.room.players.push(newPlayer);
+          publishJson(state.mqttClient, `${getTopicBase(state.roomCode)}/to-player/${pid}`, {
+            type: 'JOIN_ACCEPTED',
+            playerId: pid,
+            room: state.room,
+            serverNow: now
+          });
+          showToast(`${name} a rejoint la partie !`, 'success');
+          broadcastState();
+          return;
+        }
+
+        if (!pid) return;
+        const player = state.room.players.find(p => p.id === pid);
+        if (!player) return;
+
+        if (msg.type === 'PING') {
+          const wasOffline = !player.online;
+          player.online = true;
+          player.lastSeen = now;
+          if (wasOffline) broadcastState();
+          return;
+        }
+
+        if (msg.type === 'OFFLINE' || msg.type === 'LEAVE') {
+          if (player.online) {
+            player.online = false;
+            broadcastState();
           }
-        };
+          return;
+        }
 
-        conn.on('close', handleDisconnect);
-        conn.on('error', handleDisconnect);
+        player.online = true;
+        player.lastSeen = now;
+
+        if (msg.type === 'BUZZ_9PG') {
+          handleHostBuzz9PG(pid);
+        } else if (msg.type === 'BUZZ_FAF') {
+          handleHostBuzzFaf(pid);
+        }
       }
 
-      // --- CONNEXION JOUEUR ---
-      function connectAsPlayer(rawCode, rawName, existingPlayerId = null) {
-        if (typeof Peer === 'undefined') {
-          state.joinError = 'Bibliothèque réseau indisponible.';
+      // --- CONNEXION JOUEUR (SUPPORT 4 JOUEURS SIMULTANÉS & RECONNEXION AUTO) ---
+      async function connectAsPlayer(rawCode, rawName, existingPlayerId = null, preferredBrokerIdx = null) {
+        const ok = await ensureMqttLoaded();
+        if (!ok) {
+          state.joinError = 'Bibliothèque réseau temps réel indisponible.';
           render();
           return;
         }
+
         const code = String(rawCode || '').trim().toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
         const name = String(rawName || '').trim().slice(0, 20);
         if (code.length !== 4) {
@@ -1605,7 +1323,7 @@
           return;
         }
 
-        destroyPeer();
+        cleanupNetwork();
         state.isBusy = true;
         state.joinError = '';
         state.connectionStatus = 'connecting';
@@ -1613,62 +1331,172 @@
         state.playerName = name;
         const pid = existingPlayerId || generatePlayerId();
         state.playerId = pid;
+        state.lastStateSeq = 0;
         render();
 
-        const peer = new Peer(PEER_CONFIG);
-        state.peer = peer;
+        const targetBroker = preferredBrokerIdx !== null && MQTT_BROKERS[preferredBrokerIdx]
+          ? preferredBrokerIdx
+          : (state.prefillBroker !== null && code === state.prefillCode ? state.prefillBroker : null);
+
+        // Si on a scanné le QR code (?b=X), on cible directement ce broker ; sinon on sonde les 3 en parallèle
+        const brokersToProbe = targetBroker !== null && MQTT_BROKERS[targetBroker]
+          ? [MQTT_BROKERS[targetBroker]]
+          : MQTT_BROKERS;
+
+        const topicBase = getTopicBase(code);
+        const myReplyTopic = `${topicBase}/to-player/${pid}`;
+        const hostTopic = `${topicBase}/to-host`;
+        const stateTopic = `${topicBase}/state`;
+
+        let settled = false;
 
         state.connectTimeoutId = setTimeout(() => {
-          if (state.connectionStatus !== 'connected') {
+          if (!settled) {
+            settled = true;
+            cleanupNetwork();
             state.isBusy = false;
             state.connectionStatus = 'disconnected';
             state.joinError = `Salle ${code} introuvable ou Animateur hors-ligne.`;
-            destroyPeer();
             render();
           }
         }, CONNECT_TIMEOUT_MS);
 
-        peer.on('open', () => {
-          const conn = peer.connect(PEER_PREFIX + code, { reliable: true });
-          state.playerConn = conn;
+        brokersToProbe.forEach((broker) => {
+          let client;
+          try {
+            client = mqtt.connect(broker.url, {
+              clientId: generateClientId('p'),
+              clean: true,
+              keepalive: 20,
+              connectTimeout: 6000,
+              reconnectPeriod: 1500,
+              protocolVersion: 4,
+              // Testament MQTT : prévient l'Animateur si le téléphone se déconnecte brutalement
+              will: {
+                topic: hostTopic,
+                payload: JSON.stringify({ type: 'OFFLINE', playerId: pid }),
+                qos: 0,
+                retain: false
+              }
+            });
+          } catch (e) {
+            return;
+          }
+          state.probeClients.push(client);
 
-          conn.on('open', () => {
-            conn.send({ type: 'JOIN', name, playerId: pid });
+          client.on('connect', () => {
+            if (settled && state.mqttClient !== client) {
+              try { client.end(true); } catch (e) {}
+              return;
+            }
+            if (settled && state.mqttClient === client) {
+              // Reconnexion automatique après veille téléphone
+              state.connectionStatus = 'connected';
+              client.subscribe([myReplyTopic, stateTopic], { qos: 0 }, () => {
+                publishJson(client, hostTopic, { type: 'JOIN', playerId: pid, name, ts: Date.now() });
+              });
+              render();
+              return;
+            }
+            // Première connexion : on s'abonne au canal privé AVANT d'envoyer JOIN
+            client.subscribe(myReplyTopic, { qos: 0 }, () => {
+              publishJson(client, hostTopic, { type: 'JOIN', playerId: pid, name, ts: Date.now() });
+            });
           });
 
-          conn.on('data', (msg) => {
+          client.on('message', (topic, payload) => {
+            const msg = safeParseJson(payload);
             if (!msg || typeof msg !== 'object') return;
             if (msg.serverNow) {
               state.clockOffset = msg.serverNow - Date.now();
             }
+
             if (msg.type === 'JOIN_ACCEPTED') {
-              if (state.connectTimeoutId) {
-                clearTimeout(state.connectTimeoutId);
-                state.connectTimeoutId = null;
+              if (!settled) {
+                settled = true;
+                if (state.connectTimeoutId) {
+                  clearTimeout(state.connectTimeoutId);
+                  state.connectTimeoutId = null;
+                }
+                state.probeClients.forEach(c => {
+                  if (c !== client) {
+                    try { c.end(true); } catch (e) {}
+                  }
+                });
+                state.probeClients = [];
+                state.mqttClient = client;
+                state.brokerIndex = broker.id;
+
+                // S'abonne au flux général seulement une fois accepté par l'Animateur
+                client.subscribe(stateTopic, { qos: 0 });
+
+                // Heartbeat léger toutes les 7s pour maintenir la connexion active sur mobile
+                if (state.heartbeatIntervalId) clearInterval(state.heartbeatIntervalId);
+                state.heartbeatIntervalId = setInterval(() => {
+                  if (state.mqttClient && state.mqttClient.connected && state.view === 'player') {
+                    publishJson(state.mqttClient, hostTopic, { type: 'PING', playerId: pid, ts: Date.now() });
+                  }
+                }, 7000);
+
+                state.lastFxEventId = msg.room.fxEvent?.id || null;
+                showToast(`Connecté en tant que ${name} !`, 'success');
               }
+
               state.isBusy = false;
               state.playerId = msg.playerId;
               state.room = msg.room;
-              state.lastFxEventId = msg.room.fxEvent?.id || null;
+              state.hostSessionId = msg.room.hostSessionId || null;
+              state.lastStateSeq = msg.room.stateSeq || 0;
               state.view = 'player';
               state.connectionStatus = 'connected';
-              saveSession({ role: 'player', roomCode: code, playerId: msg.playerId, playerName: name });
-              showToast(`Connecté en tant que ${name} !`, 'success');
+              saveSession({
+                role: 'player',
+                roomCode: code,
+                playerId: msg.playerId,
+                playerName: name,
+                brokerIndex: broker.id
+              });
               handleRoomSideEffects(msg.room);
               render();
-            } else if (msg.type === 'JOIN_REJECTED') {
-              if (state.connectTimeoutId) {
-                clearTimeout(state.connectTimeoutId);
-                state.connectTimeoutId = null;
+              return;
+            }
+
+            if (msg.type === 'JOIN_REJECTED') {
+              if (!settled) {
+                settled = true;
+                cleanupNetwork();
+                state.isBusy = false;
+                state.connectionStatus = 'idle';
+                state.joinError = msg.reason || 'Connexion refusée.';
+                render();
               }
-              state.isBusy = false;
-              state.connectionStatus = 'idle';
-              state.joinError = msg.reason || 'Connexion refusée.';
-              destroyPeer();
-              render();
-            } else if (msg.type === 'STATE_UPDATE') {
+              return;
+            }
+
+            // On ignore les messages d'autres brokers ou reçus avant validation
+            if (!settled || state.mqttClient !== client || state.view !== 'player') return;
+
+            if (msg.type === 'KICKED') {
+              showToast("Vous avez été retiré de la salle par l'animateur.", 'warn');
+              leaveToLanding();
+              return;
+            }
+
+            if (msg.type === 'ROOM_CLOSED') {
+              showToast("L'animateur a fermé la salle.", 'warn');
+              leaveToLanding();
+              return;
+            }
+
+            if (msg.type === 'STATE_UPDATE' && msg.room) {
+              const incomingSeq = msg.room.stateSeq || 0;
+              const sameSession = !state.hostSessionId || !msg.room.hostSessionId || msg.room.hostSessionId === state.hostSessionId;
+              if (sameSession && incomingSeq < state.lastStateSeq) return;
+
+              state.hostSessionId = msg.room.hostSessionId || state.hostSessionId;
+              state.lastStateSeq = incomingSeq;
               state.room = msg.room;
-              // Vérifie si le joueur a été retiré par l'animateur
+
               const stillInRoom = (msg.room.players || []).some(p => p.id === state.playerId);
               if (!stillInRoom) {
                 showToast("Vous avez été retiré de la salle par l'animateur.", 'warn');
@@ -1677,62 +1505,59 @@
               }
               handleRoomSideEffects(msg.room);
               render();
-            } else if (msg.type === 'ROOM_CLOSED') {
-              showToast("L'animateur a fermé la salle.", 'warn');
-              leaveToLanding();
             }
           });
 
-          const onLost = () => {
-            if (state.view === 'player') {
+          client.on('offline', () => {
+            if (settled && state.mqttClient === client && state.view === 'player') {
               state.connectionStatus = 'disconnected';
               render();
             }
-          };
-          conn.on('close', onLost);
-          conn.on('error', onLost);
-        });
+          });
 
-        peer.on('error', (err) => {
-          console.error('Erreur Peer Joueur:', err);
-          if (state.connectTimeoutId) {
-            clearTimeout(state.connectTimeoutId);
-            state.connectTimeoutId = null;
-          }
-          state.isBusy = false;
-          state.connectionStatus = 'disconnected';
-          if (state.view === 'landing') {
-            state.joinError = err.type === 'peer-unavailable'
-              ? `Aucune salle active trouvée avec le code ${code}.`
-              : 'Impossible de joindre la salle. Vérifiez le code.';
-          }
-          render();
+          client.on('error', () => {
+            if (!settled) {
+              try { client.end(true); } catch (e) {}
+            }
+          });
         });
       }
 
       function sendPlayerAction(type) {
-        if (state.view !== 'player' || !state.playerConn || !state.playerConn.open) {
+        if (state.view !== 'player' || !state.mqttClient || !state.mqttClient.connected) {
           showToast('Hors-ligne : cliquez sur Reconnecter.', 'warn');
           return;
         }
         vibrate(35);
-        try {
-          state.playerConn.send({ type });
-        } catch (e) {
+        const sent = publishJson(state.mqttClient, `${getTopicBase(state.roomCode)}/to-host`, {
+          type,
+          playerId: state.playerId,
+          ts: Date.now()
+        });
+        if (!sent) {
           showToast('Erreur envoi du buzz.', 'error');
         }
       }
 
       function leaveToLanding() {
-        if (state.view === 'host') {
-          state.hostConnections.forEach(conn => {
-            try { if (conn.open) conn.send({ type: 'ROOM_CLOSED' }); } catch (e) {}
+        if (state.view === 'host' && state.mqttClient && state.mqttClient.connected && state.roomCode) {
+          const base = getTopicBase(state.roomCode);
+          publishJson(state.mqttClient, `${base}/state`, { type: 'ROOM_CLOSED', ts: Date.now() }, { qos: 0, retain: false });
+          // Efface l'état retenu sur le broker
+          try { state.mqttClient.publish(`${base}/state`, '', { qos: 0, retain: true }); } catch (e) {}
+        } else if (state.view === 'player' && state.mqttClient && state.mqttClient.connected && state.roomCode) {
+          publishJson(state.mqttClient, `${getTopicBase(state.roomCode)}/to-host`, {
+            type: 'LEAVE',
+            playerId: state.playerId
           });
         }
-        destroyPeer();
+        cleanupNetwork();
         clearSession();
         closeModal();
         state.roomCode = '';
+        state.brokerIndex = null;
+        state.hostSessionId = null;
+        state.lastStateSeq = 0;
         state.playerId = null;
         state.playerName = '';
         state.room = null;
@@ -1748,11 +1573,9 @@
       // =========================================================================
       function removePlayer(playerId) {
         if (!state.room) return;
-        const conn = state.hostConnections.get(playerId);
-        if (conn) {
-          try { conn.close(); } catch (e) {}
-          state.hostConnections.delete(playerId);
-        }
+        publishJson(state.mqttClient, `${getTopicBase(state.roomCode)}/to-player/${playerId}`, {
+          type: 'KICKED'
+        });
         state.room.players = state.room.players.filter(p => p.id !== playerId);
         if (state.room.ninePG.activeBuzzerId === playerId) state.room.ninePG.activeBuzzerId = null;
         state.room.ninePG.lockedOutIds = (state.room.ninePG.lockedOutIds || []).filter(id => id !== playerId);
@@ -2343,7 +2166,7 @@
             <div class="w-full max-w-4xl space-y-6">
               <div class="text-center">
                 <div class="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-amber-400/15 border border-amber-400/40 text-amber-300 text-xs font-black uppercase tracking-widest mb-4">
-                  Plateau TV • Temps réel (P2P)
+                  Plateau TV • Temps réel (Multi-joueurs)
                 </div>
                 <h1 class="text-4xl sm:text-6xl font-black tracking-tight text-white">
                   QPUC <span class="text-transparent bg-clip-text bg-gradient-to-r from-amber-300 to-yellow-500">Live</span>
@@ -2402,7 +2225,7 @@
 
       function bindLandingEvents() {
         const createBtn = document.getElementById('btn-create-room');
-        if (createBtn) createBtn.onclick = () => startHostPeer();
+        if (createBtn) createBtn.onclick = () => startHostNetwork();
 
         const codeInput = document.getElementById('join-code');
         const nameInput = document.getElementById('join-name');
@@ -2441,7 +2264,10 @@
                 </div>
                 <div class="hidden sm:block">
                   <div class="text-xs font-black uppercase tracking-widest text-cyan-300">Mode Animateur</div>
-                  <div class="text-xs text-slate-400">${players.length}/4 joueur(s)</div>
+                  <div class="text-xs text-slate-400 flex items-center gap-2">
+                    <span>${players.length}/4 joueur(s)</span>
+                    ${state.brokerIndex !== null && MQTT_BROKERS[state.brokerIndex] ? `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-900 border border-slate-700 text-[10px] font-bold ${state.connectionStatus === 'connected' ? 'text-emerald-300' : 'text-rose-300'}">${renderOnlineDot(state.connectionStatus === 'connected')} ${escapeHtml(MQTT_BROKERS[state.brokerIndex].name)}</span>` : ''}
+                  </div>
                 </div>
               </div>
 
@@ -3220,7 +3046,7 @@
         const mute = document.getElementById('btn-player-mute');
         if (mute) mute.onclick = () => { state.muted = !state.muted; render(); };
         const reconnect = document.getElementById('btn-player-reconnect');
-        if (reconnect) reconnect.onclick = () => connectAsPlayer(state.roomCode, state.playerName, state.playerId);
+        if (reconnect) reconnect.onclick = () => connectAsPlayer(state.roomCode, state.playerName, state.playerId, state.brokerIndex);
         const b9 = document.getElementById('btn-buzz-9pg');
         if (b9) b9.onclick = () => sendPlayerAction('BUZZ_9PG');
         const bf = document.getElementById('btn-buzz-faf');
@@ -3238,8 +3064,11 @@
 
         const params = new URLSearchParams(window.location.search);
         const urlRoom = (params.get('room') || '').trim().toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
+        const urlBrokerRaw = params.get('b');
+        const urlBroker = urlBrokerRaw !== null && /^\d+$/.test(urlBrokerRaw) ? Number(urlBrokerRaw) : null;
         if (urlRoom) {
           state.prefillCode = urlRoom;
+          state.prefillBroker = urlBroker;
         }
 
         startLocalTimerLoop();
@@ -3250,9 +3079,9 @@
         if (saved && saved.roomCode && (!urlRoom || urlRoom === saved.roomCode)) {
           if (saved.role === 'host') {
             const savedRoom = loadHostRoom();
-            startHostPeer(saved.roomCode, 0, savedRoom);
+            startHostNetwork(saved.roomCode, savedRoom, saved.brokerIndex ?? null);
           } else if (saved.role === 'player' && saved.playerId && saved.playerName) {
-            connectAsPlayer(saved.roomCode, saved.playerName, saved.playerId);
+            connectAsPlayer(saved.roomCode, saved.playerName, saved.playerId, saved.brokerIndex ?? urlBroker);
           }
         }
       }
